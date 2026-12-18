@@ -229,7 +229,7 @@ export class OrderService {
       items: Array<{ foodId: string; quantity: number }>;
       pickupTimeSlot?: string;
       pickupLocation?: string;
-      paymentMethod?: 'RAZORPAY' | 'COUNTER';
+      paymentMethod?: 'RAZORPAY' | 'COUNTER' | 'WALLET';
     },
     idempotencyKey?: string,
     ipAddress?: string
@@ -331,17 +331,42 @@ export class OrderService {
       }
 
       const payment = PaymentAdapter.initiatePayment(orderId, totalAmount);
+      const requestedWallet = input.paymentMethod === 'WALLET';
       const requestedCounter = input.paymentMethod === 'COUNTER';
-      const initialPaymentStatus = requestedCounter
+
+      let initialPaymentStatus = requestedCounter
         ? payment.integrationStatus === 'ACTIVE'
           ? 'COUNTER'
           : 'NOT_INTEGRATED'
         : payment.paymentStatus;
-      const initialPaymentMethod = requestedCounter
+      let initialPaymentMethod = requestedCounter
         ? 'COUNTER'
         : payment.integrationStatus === 'ACTIVE'
         ? 'RAZORPAY'
         : payment.integrationStatus;
+      let providerRef = payment.providerReference;
+
+      if (requestedWallet) {
+        const deductRes = db
+          .prepare('UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND balance >= ?')
+          .run(totalAmount, now, user.id, totalAmount);
+        if (deductRes.changes === 0) {
+          const acc = db.prepare('SELECT balance FROM wallet_accounts WHERE user_id = ?').get(user.id) as { balance: number } | undefined;
+          const currentBal = Number(acc?.balance || 0);
+          throw Object.assign(
+            new Error(`Insufficient wallet balance (available: ₹${currentBal.toFixed(2)}, required: ₹${totalAmount.toFixed(2)}).`),
+            { statusCode: 409 }
+          );
+        }
+        db.prepare(`
+          INSERT INTO wallet_transactions (id, user_id, type, amount, status, payment_method, description, created_at, updated_at)
+          VALUES (?, ?, 'ORDER_PAYMENT', ?, 'COMPLETED', 'WALLET', ?, ?, ?)
+        `).run(`wtx_${generateRandomHex(8)}`, user.id, totalAmount, `Order payment (${shortCode})`, now, now);
+
+        initialPaymentStatus = 'PAID';
+        initialPaymentMethod = 'WALLET';
+        providerRef = `WALLET-${shortCode}`;
+      }
 
       // 3. Persist Order
       db.prepare(`
@@ -359,7 +384,7 @@ export class OrderService {
         totalAmount,
         initialPaymentStatus,
         initialPaymentMethod,
-        payment.providerReference,
+        providerRef,
         normalizedPayload.pickupTimeSlot,
         normalizedPayload.pickupLocation,
         now,
@@ -911,7 +936,26 @@ export class OrderService {
     });
 
     let finalOrder = updated;
-    if (updated.paymentStatus === 'PAID' && updated.razorpayPaymentId) {
+    if (updated.paymentMethod === 'WALLET' && updated.paymentStatus === 'PAID') {
+      const now = Date.now();
+      const refundRef = `WREF-${updated.shortCode}`;
+      finalOrder = runTransaction((db) => {
+        db.prepare(
+          'INSERT INTO wallet_accounts (user_id, balance, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance, updated_at = excluded.updated_at'
+        ).run(updated.userId, updated.totalAmount, now);
+        db.prepare(`
+          INSERT INTO wallet_transactions (id, user_id, type, amount, status, payment_method, description, created_at, updated_at)
+          VALUES (?, ?, 'REFUND', ?, 'COMPLETED', 'WALLET', ?, ?, ?)
+        `).run(`wtx_${generateRandomHex(8)}`, updated.userId, updated.totalAmount, `Refund for cancelled order ${updated.shortCode}`, now, now);
+        db.prepare(`
+          UPDATE orders
+          SET refund_status = 'PROCESSED', refund_id = ?, payment_status = 'REFUNDED', updated_at = ?
+          WHERE id = ?
+        `).run(refundRef, now, orderId);
+        const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+        return hydrateOrder(db, refreshed, updated.userId === actor.id);
+      });
+    } else if (updated.paymentStatus === 'PAID' && updated.razorpayPaymentId) {
       const refund = await PaymentAdapter.requestRefund(updated.razorpayPaymentId, updated.totalAmount);
       const now = Date.now();
       finalOrder = runTransaction((db) => {

@@ -43,7 +43,8 @@ export const CartView: React.FC<CartViewProps> = ({
   const [paymentState, setPaymentState] = useState<PaymentFlowState>('IDLE');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
-  const [paymentMode, setPaymentMode] = useState<'RAZORPAY' | 'COUNTER'>('COUNTER');
+  const [paymentMode, setPaymentMode] = useState<'RAZORPAY' | 'WALLET' | 'COUNTER'>('COUNTER');
+  const [walletBalance, setWalletBalance] = useState<number>(currentUser?.walletBalance ?? 0);
   const [gatewayStatus, setGatewayStatus] = useState<{ status: string; message: string }>({
     status: 'DISABLED',
     message: 'Checking payment gateway status...',
@@ -55,6 +56,10 @@ export const CartView: React.FC<CartViewProps> = ({
   );
 
   useEffect(() => {
+    serverApi
+      .getWallet()
+      .then((w) => setWalletBalance(Number(w.balance || 0)))
+      .catch(() => {});
     serverApi
       .getPaymentStatus()
       .then((res) => {
@@ -97,7 +102,7 @@ export const CartView: React.FC<CartViewProps> = ({
   const convenienceFee = 0;
   const totalAmount = Math.max(0, itemTotal - appliedDiscount + convenienceFee);
 
-  const isWalletInsufficient = false;
+  const isWalletInsufficient = paymentMode === 'WALLET' && walletBalance < totalAmount;
   const isFaculty = currentUser?.role === 'FACULTY';
 
   const handleApplyPromo = (e: React.FormEvent) => {
@@ -170,7 +175,11 @@ export const CartView: React.FC<CartViewProps> = ({
           items,
           idempotencyKey,
           undefined,
-          paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE' ? 'RAZORPAY' : 'COUNTER'
+          paymentMode === 'WALLET'
+            ? 'WALLET'
+            : paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
+            ? 'RAZORPAY'
+            : 'COUNTER'
         );
         targetOrderId = order.id;
         setActiveOrderId(order.id);
@@ -481,12 +490,12 @@ export const CartView: React.FC<CartViewProps> = ({
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <button
                   type="button"
                   disabled={gatewayStatus.status !== 'ACTIVE'}
                   onClick={() => setPaymentMode('RAZORPAY')}
-                  className={`p-3 rounded-2xl border text-left transition-all disabled:opacity-50 ${
+                  className={`p-3 rounded-2xl border text-left transition-all disabled:opacity-50 cursor-pointer ${
                     paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
                       ? 'border-orange-700 bg-orange-50 dark:bg-orange-950/30 text-orange-800 dark:text-orange-300'
                       : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
@@ -496,14 +505,32 @@ export const CartView: React.FC<CartViewProps> = ({
                     <CreditCard className="w-4 h-4" />
                     <span>Razorpay</span>
                   </div>
-                  <span className="text-[10px] block mt-0.5 opacity-80">UPI QR / ID / Number · Card</span>
+                  <span className="text-[10px] block mt-0.5 opacity-80">UPI QR / ID · Card</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPaymentMode('WALLET')}
+                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                    paymentMode === 'WALLET'
+                      ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                      : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-extrabold text-xs">
+                    <Wallet className="w-4 h-4" />
+                    <span>Wallet</span>
+                  </div>
+                  <span className={`text-[10px] block mt-0.5 ${walletBalance < totalAmount ? 'text-rose-600 font-semibold' : 'opacity-80'}`}>
+                    Bal: ₹{walletBalance.toFixed(2)}{walletBalance < totalAmount ? ' (Low)' : ''}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setPaymentMode('COUNTER')}
-                  className={`p-3 rounded-2xl border text-left transition-all ${
-                    paymentMode === 'COUNTER' || gatewayStatus.status !== 'ACTIVE'
+                  className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
+                    paymentMode === 'COUNTER' || (paymentMode === 'RAZORPAY' && gatewayStatus.status !== 'ACTIVE')
                       ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/30 text-orange-700 dark:text-orange-300'
                       : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
@@ -572,6 +599,10 @@ export const CartView: React.FC<CartViewProps> = ({
                     <span>
                       {activeOrderId && (paymentState === 'FAILED' || paymentState === 'CANCELLED')
                         ? 'Retry Razorpay Payment'
+                        : paymentMode === 'WALLET'
+                        ? isWalletInsufficient
+                          ? `Insufficient Wallet (₹${walletBalance.toFixed(0)})`
+                          : 'Pay via Wallet & Reserve Stock'
                         : paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
                         ? 'Pay with Razorpay & Reserve Stock'
                         : 'Place Order & Reserve Stock'}

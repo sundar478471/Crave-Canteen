@@ -272,7 +272,7 @@ export const serverApi = {
     items: Array<{ foodId: string; quantity: number }>,
     idempotencyKey: string,
     pickupTimeSlot?: string,
-    paymentMethod?: 'RAZORPAY' | 'COUNTER'
+    paymentMethod?: 'RAZORPAY' | 'COUNTER' | 'WALLET'
   ): Promise<{ order: ServerOrder; replayed: boolean; payment: any }> {
     return apiRequest('/api/orders', {
       method: 'POST',
@@ -426,6 +426,35 @@ export const serverApi = {
     razorpaySignature: string;
   }): Promise<{ success: boolean; orderId: string; paymentStatus: string; razorpayPaymentId: string }> {
     return apiRequest('/api/payments/razorpay/verify', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getWallet(): Promise<{ balance: number; transactions: any[]; gatewayStatus: any }> {
+    return apiRequest('/api/wallet');
+  },
+
+  async createWalletTopupOrder(amount: number): Promise<{
+    keyId: string;
+    razorpayOrderId: string;
+    amountPaise: number;
+    currency: string;
+    transactionId: string;
+    prefill: { name: string; email: string; contact?: string };
+  }> {
+    return apiRequest('/api/wallet/topup/create-order', {
+      method: 'POST',
+      body: JSON.stringify({ amount }),
+    });
+  },
+
+  async verifyWalletTopup(payload: {
+    razorpayOrderId: string;
+    razorpayPaymentId: string;
+    razorpaySignature: string;
+  }): Promise<{ success: boolean; status: string; balance?: number; message?: string }> {
+    return apiRequest('/api/wallet/topup/verify', {
       method: 'POST',
       body: JSON.stringify(payload),
     });

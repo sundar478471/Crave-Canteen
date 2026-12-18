@@ -1,11 +1,13 @@
 import React from 'react';
-import { Order, OrderStatus } from '../../types';
-import { CheckCircle2, Clock, MapPin, Receipt, ArrowRight, Home, AlertTriangle, Wallet } from 'lucide-react';
+import { Order } from '../../types';
+import { CheckCircle2, ArrowRight, Home, AlertTriangle, Eye } from 'lucide-react';
+import { BillQrCode } from '../common/BillQrCode';
 
 interface OrderSuccessModalProps {
   order: Order | null;
   onClose: () => void;
   onTrackOrder: (orderId: string) => void;
+  onViewDetails?: (order: Order) => void;
   onGoHome: () => void;
 }
 
@@ -13,6 +15,7 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
   order,
   onClose,
   onTrackOrder,
+  onViewDetails,
   onGoHome
 }) => {
   if (!order) return null;
@@ -42,16 +45,24 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
         </div>
 
         {order.arrivalToken?.token && (
-          <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-1">
-            <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 block">
-              Single-use arrival verification token
-            </span>
-            <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-orange-700 dark:text-orange-400">
-              {order.arrivalToken.token}
-            </p>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
-              Valid until {new Date(order.arrivalToken.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-            </p>
+          <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="space-y-1 text-center sm:text-left">
+              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 block">
+                Single-use arrival verification token
+              </span>
+              <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-orange-700 dark:text-orange-400">
+                {order.arrivalToken.token}
+              </p>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+                Valid until {new Date(order.arrivalToken.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </p>
+            </div>
+            <BillQrCode
+              orderId={order.id}
+              shortCode={order.shortCode}
+              size={84}
+              label={order.shortCode || order.id}
+            />
           </div>
         )}
 
@@ -119,24 +130,40 @@ export const OrderSuccessModal: React.FC<OrderSuccessModalProps> = ({
         )}
 
         {/* Buttons */}
-        <div className="grid grid-cols-2 gap-3 pt-2">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
           <button
+            type="button"
             onClick={() => {
               onClose();
               onGoHome();
             }}
-            className="py-3 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer"
+            className="py-3 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer"
           >
             <Home className="w-4 h-4" />
             <span>Back to Home</span>
           </button>
 
+          {onViewDetails && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onViewDetails(order);
+              }}
+              className="py-3 px-3 rounded-xl border border-orange-200 dark:border-orange-800 bg-orange-50 dark:bg-orange-950/30 text-orange-800 dark:text-orange-300 hover:bg-orange-100 dark:hover:bg-orange-950/50 font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+            >
+              <Eye className="w-4 h-4" />
+              <span>View Details &amp; QR</span>
+            </button>
+          )}
+
           <button
+            type="button"
             onClick={() => {
               onClose();
               onTrackOrder(order.id);
             }}
-            className="py-3 px-4 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-black text-xs shadow-lg shadow-orange-500/25 flex items-center justify-center gap-2 transition-all cursor-pointer"
+            className="py-3 px-3 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-black text-xs shadow-lg shadow-orange-500/25 flex items-center justify-center gap-1.5 transition-all cursor-pointer"
           >
             <span>Track Order</span>
             <ArrowRight className="w-4 h-4" />

@@ -7,6 +7,7 @@ import FoodCard from '../menu/FoodCard';
 import { FoodDetailsModal } from '../food/FoodDetailsModal';
 import { CartView } from '../cart/CartView';
 import { CartDrawer } from '../cart/CartDrawer';
+import { serverApi } from '../../services/api/serverApi';
 import { OrderSuccessModal } from '../orders/OrderSuccessModal';
 import { OrderDetailsModal } from '../orders/OrderDetailsModal';
 import { AddMoneyModal } from '../wallet/AddMoneyModal';
@@ -15,7 +16,7 @@ import { ChangePasswordModal } from '../profile/ChangePasswordModal';
 import { SupportForms } from '../support/SupportForms';
 import { 
   Search, ShieldCheck, Sparkles, Leaf, Utensils, Heart, 
-  Wallet, Plus, ClipboardList, CheckCircle2, ArrowRight, RotateCcw, Clock, Bell, User as UserIcon
+  Wallet, Plus, ClipboardList, CheckCircle2, ArrowRight, RotateCcw, Clock, Bell, User as UserIcon, Eye
 } from 'lucide-react';
 
 interface FacultyPortalProps {
@@ -74,6 +75,32 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
   // Notifications State
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [notificationFilter, setNotificationFilter] = useState<'All' | 'Orders' | 'Menu' | 'Offers' | 'System'>('All');
+
+  const refreshWallet = async () => {
+    try {
+      const w = await serverApi.getWallet();
+      onUserUpdated({
+        ...currentUser,
+        walletBalance: w.balance,
+        transactions: (w.transactions || []).map((t: any) => ({
+          id: t.id,
+          type: (t.type === 'TOPUP' ? 'TOP_UP' : t.type === 'REFUND' ? 'REFUND' : 'ORDER_PAYMENT') as 'TOP_UP' | 'REFUND' | 'ORDER_PAYMENT',
+          amount: Number(t.amount),
+          description: t.description || t.type,
+          timestamp: Number(t.createdAt),
+          date: Number(t.createdAt),
+          reference: t.razorpayPaymentId || t.razorpayOrderId || t.id,
+          status: t.status === 'COMPLETED' ? 'SUCCESS' : t.status,
+        })),
+      });
+    } catch {
+      // ignore if wallet fetch fails
+    }
+  };
+
+  React.useEffect(() => {
+    refreshWallet();
+  }, [currentUser.id]);
 
   // Favorites heart toggle
   const userFavorites = currentUser.favorites || [];
@@ -475,7 +502,7 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
               onClearCart={onClearCart}
               currentUser={currentUser}
               onOrderSuccess={(ord) => setSuccessOrder(ord)}
-              onWalletUpdated={() => { if (onRefreshData) onRefreshData(); }}
+              onWalletUpdated={() => { refreshWallet(); if (onRefreshData) onRefreshData(); }}
               onNavigateToMenu={() => onNavigateTab('menu')}
             />
           )}
@@ -582,9 +609,10 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
                         <button
                           type="button"
                           onClick={() => setInspectOrder(ord)}
-                          className="px-3.5 py-2 rounded-lg bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-700 text-white font-medium text-xs transition-colors cursor-pointer"
+                          className="px-3.5 py-2 rounded-lg bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-700 text-white font-medium text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer"
                         >
-                          View Details
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>View Details</span>
                         </button>
                       </div>
                     </div>
@@ -938,6 +966,7 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
         order={successOrder}
         onClose={() => setSuccessOrder(null)}
         onTrackOrder={() => onNavigateTab('orders')}
+        onViewDetails={(ord) => setInspectOrder(ord)}
         onGoHome={() => onNavigateTab('home')}
       />
 
@@ -954,7 +983,10 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
         isOpen={isAddMoneyOpen}
         onClose={() => setIsAddMoneyOpen(false)}
         currentUser={currentUser}
-        onSuccess={(newBal) => onUserUpdated({ ...currentUser, walletBalance: newBal })}
+        onSuccess={(newBal) => {
+          onUserUpdated({ ...currentUser, walletBalance: newBal });
+          refreshWallet();
+        }}
       />
 
       {/* Edit Profile Modal */}

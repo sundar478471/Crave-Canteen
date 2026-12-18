@@ -17,6 +17,7 @@ import aiRoutes from './routes/ai.routes';
 import notificationRoutes from './routes/notification.routes';
 import reportRoutes from './routes/report.routes';
 import paymentRoutes from './routes/payment.routes';
+import walletRoutes from './routes/wallet.routes';
 import { PaymentController } from './controllers/payment.controller';
 
 export async function createApp(options?: { databasePath?: string; skipVite?: boolean }) {
@@ -82,6 +83,7 @@ export async function createApp(options?: { databasePath?: string; skipVite?: bo
   app.use('/api/users', userRoutes);
   app.use('/api/admin', adminRoutes);
   app.use('/api/payments', paymentRoutes);
+  app.use('/api/wallet', walletRoutes);
   app.use('/api/ai', aiRoutes);
   app.use('/api/notifications', notificationRoutes);
   app.use('/api/reports', reportRoutes);

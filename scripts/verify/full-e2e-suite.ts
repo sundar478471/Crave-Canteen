@@ -715,6 +715,48 @@ async function main() {
       });
       assert(fRes.status === 200 && fRes.data.order?.status === stage, `QR item fulfillment advances order to ${stage} (200)`);
     }
+
+    // Wallet Top-Up endpoints
+    const wGet = await apiCall(baseUrl, 'GET', '/api/wallet', studentJar);
+    assert(wGet.status === 200 && typeof wGet.data.balance === 'number', 'GET /api/wallet returns numeric server balance (200)');
+
+    const wBadSig = await apiCall(baseUrl, 'POST', '/api/wallet/topup/verify', studentJar, {
+      razorpayOrderId: 'order_WalletTest1',
+      razorpayPaymentId: 'pay_WalletTest1',
+      razorpaySignature: 'invalid_sig',
+    });
+    assert(wBadSig.status === 400, 'Wallet top-up verify rejects invalid Razorpay signature (400)');
+
+    // Wallet payment in Cart: insufficient balance rejected (409), sufficient balance deducted & refunded on cancel
+    const lowWalletOrd = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'WALLET',
+      idempotencyKey: `s7-wlow-${Date.now()}`,
+    });
+    assert(lowWalletOrd.status === 409, 'WALLET order rejected when wallet balance is insufficient (409)');
+
+    const stuRow = getDb().prepare("SELECT id FROM users WHERE email = 'student@cravecanteen.edu'").get() as { id: string };
+    getDb().prepare('INSERT INTO wallet_accounts (user_id, balance, updated_at) VALUES (?, 500, ?) ON CONFLICT(user_id) DO UPDATE SET balance = 500, updated_at = excluded.updated_at').run(stuRow.id, Date.now());
+
+    const paidWalletOrd = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'WALLET',
+      idempotencyKey: `s7-wpaid-${Date.now()}`,
+    });
+    assert(
+      paidWalletOrd.status === 201 &&
+        paidWalletOrd.data.order?.paymentStatus === 'PAID' &&
+        paidWalletOrd.data.order?.paymentMethod === 'WALLET',
+      'WALLET order succeeds (201) and marks PAID'
+    );
+    const afterDeduct = await apiCall(baseUrl, 'GET', '/api/wallet', studentJar);
+    const expectedBal = 500 - Number(paidWalletOrd.data.order.totalAmount);
+    assert(Math.abs(afterDeduct.data.balance - expectedBal) < 0.01, `Wallet balance reduced after order (${afterDeduct.data.balance} === ${expectedBal})`);
+
+    const cancelWalletOrd = await apiCall(baseUrl, 'POST', `/api/orders/${paidWalletOrd.data.order.id}/cancel`, studentJar, { reason: 'Test refund' });
+    assert(cancelWalletOrd.status === 200 && cancelWalletOrd.data.order?.paymentStatus === 'REFUNDED', 'Cancelling WALLET Booked order refunds to wallet (REFUNDED)');
+    const afterRefund = await apiCall(baseUrl, 'GET', '/api/wallet', studentJar);
+    assert(Math.abs(afterRefund.data.balance - 500) < 0.01, 'Wallet balance restored after cancellation refund (500)');
   } finally {
     server.close();
     closeDatabase();

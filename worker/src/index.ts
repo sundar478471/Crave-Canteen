@@ -654,6 +654,14 @@ export default {
           ]);
           if (targetOrderId) {
             await syncFirestoreOrderPayment(env, targetOrderId, { paymentStatus: 'PAID', paymentMethod: 'RAZORPAY', razorpayOrderId: rzpOrderId, razorpayPaymentId: rzpPaymentId, updatedAt: now });
+          } else if (rzpOrderId) {
+            const wtx = await db.prepare("SELECT id, user_id, amount, status FROM wallet_transactions WHERE razorpay_order_id = ? AND status = 'PENDING'").bind(rzpOrderId).first<{ id: string; user_id: string; amount: number; status: string }>();
+            if (wtx) {
+              await db.batch([
+                db.prepare("UPDATE wallet_transactions SET status = 'COMPLETED', razorpay_payment_id = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'").bind(rzpPaymentId, now, wtx.id),
+                db.prepare('INSERT INTO wallet_accounts (user_id, balance, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance, updated_at = excluded.updated_at').bind(wtx.user_id, Number(wtx.amount), now),
+              ]);
+            }
           }
           await logWebhook('info', 'webhook_payment_captured', { orderId: targetOrderId, rzpOrderId, rzpPaymentId });
         } else if (event === 'order.paid' && (ordEntity || payEntity)) {
@@ -908,19 +916,48 @@ export default {
         }
 
         const payStat = paymentStatus(env);
+        const requestedWallet = body.paymentMethod === 'WALLET';
         const requestedCounter = body.paymentMethod === 'COUNTER';
-        const initPayStatus = requestedCounter
+        let initPayStatus = requestedCounter
           ? (payStat.status === 'ACTIVE' ? 'COUNTER' : 'NOT_INTEGRATED')
           : (payStat.status === 'ACTIVE' ? 'PENDING' : 'NOT_INTEGRATED');
-        const initPayMethod = requestedCounter
+        let initPayMethod = requestedCounter
           ? 'COUNTER'
           : (payStat.status === 'ACTIVE' ? 'RAZORPAY' : 'DISABLED');
+        let providerRef: string | null = null;
+
+        if (requestedWallet) {
+          const wDeduct = await db
+            .prepare('UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND balance >= ?')
+            .bind(totalAmount, now, auth.user.id, totalAmount)
+            .run();
+          if ((wDeduct.meta?.changes || 0) === 0) {
+            for (const r of reservedSoFar) {
+              await db.prepare('UPDATE inventory SET reserved_quantity = MAX(0, reserved_quantity - ?) WHERE food_item_id = ?').bind(r.quantity, r.foodId).run();
+            }
+            const acc = await db.prepare('SELECT balance FROM wallet_accounts WHERE user_id = ?').bind(auth.user.id).first<{ balance: number }>();
+            const currentBal = Number(acc?.balance || 0);
+            return jsonResponse(
+              { error: `Insufficient wallet balance (available: ₹${currentBal.toFixed(2)}, required: ₹${totalAmount.toFixed(2)}).` },
+              409
+            );
+          }
+          initPayStatus = 'PAID';
+          initPayMethod = 'WALLET';
+          providerRef = `WALLET-${shortCode}`;
+        }
+
         const arrToken = `ARR-${randomHex(6).toUpperCase()}`;
         const stmts: D1PreparedStatement[] = [
-          db.prepare("INSERT INTO orders (id, short_code, user_id, user_name, user_email, status, total_amount, payment_status, payment_method, pickup_time_slot, pickup_location, version, created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, 'Booked', ?, ?, ?, ?, 'Main Canteen Counter', 1, ?, ?, ?)").bind(orderId, shortCode, auth.user.id, auth.user.name, auth.user.email, totalAmount, initPayStatus, initPayMethod, body.pickupTimeSlot || null, now, expiresAt, now),
+          db.prepare("INSERT INTO orders (id, short_code, user_id, user_name, user_email, status, total_amount, payment_status, payment_method, payment_provider_ref, pickup_time_slot, pickup_location, version, created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, 'Booked', ?, ?, ?, ?, ?, 'Main Canteen Counter', 1, ?, ?, ?)").bind(orderId, shortCode, auth.user.id, auth.user.name, auth.user.email, totalAmount, initPayStatus, initPayMethod, providerRef, body.pickupTimeSlot || null, now, expiresAt, now),
           db.prepare('INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(`arr_${randomHex(8)}`, orderId, sha256(arrToken), arrToken, expiresAt, now),
           db.prepare("INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, NULL, 'Booked', ?, ?, 'Order created and stock reserved', ?)").bind(`evt_${randomHex(8)}`, orderId, auth.user.id, auth.user.role, now),
         ];
+        if (requestedWallet) {
+          stmts.push(
+            db.prepare("INSERT INTO wallet_transactions (id, user_id, type, amount, status, payment_method, description, created_at, updated_at) VALUES (?, ?, 'ORDER_PAYMENT', ?, 'COMPLETED', 'WALLET', ?, ?, ?)").bind(`wtx_${randomHex(8)}`, auth.user.id, totalAmount, `Order payment (${shortCode})`, now, now)
+          );
+        }
         for (const r of reservedSoFar) {
           stmts.push(db.prepare('INSERT INTO order_items (id, order_id, food_item_id, item_name, unit_price, quantity, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(`oi_${randomHex(8)}`, orderId, r.foodId, r.name, r.price, r.quantity, r.lineTotal));
           stmts.push(db.prepare("INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at) VALUES (?, ?, 0, ?, 'ORDER_RESERVATION', ?, ?, ?)").bind(`mov_${randomHex(8)}`, r.foodId, r.quantity, orderId, auth.user.id, now));
@@ -933,6 +970,88 @@ export default {
         await db.prepare("INSERT INTO idempotency_requests (id, idempotency_key, user_id, endpoint, payload_hash, status_code, response_json, created_at) VALUES (?, ?, ?, 'POST /api/orders', ?, 201, ?, ?)").bind(`idem_${randomHex(8)}`, idemKey, auth.user.id, payloadHash, JSON.stringify(respBody), now).run();
         await logAudit(db, { actorId: auth.user.id, actorRole: auth.user.role, action: 'ORDER_CREATED', entityType: 'orders', entityId: orderId, details: { totalAmount }, ip });
         return jsonResponse(respBody, 201);
+      }
+
+      // Wallet endpoints
+      if (pathname === '/api/wallet' && request.method === 'GET') {
+        const acc = await db.prepare('SELECT balance FROM wallet_accounts WHERE user_id = ?').bind(auth.user.id).first<{ balance: number }>();
+        const txs = await db
+          .prepare('SELECT id, type, amount, status, payment_method as paymentMethod, razorpay_order_id as razorpayOrderId, razorpay_payment_id as razorpayPaymentId, description, created_at as createdAt FROM wallet_transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50')
+          .bind(auth.user.id)
+          .all();
+        return jsonResponse({ balance: Number(acc?.balance || 0), transactions: txs.results || [], gatewayStatus: paymentStatus(env) });
+      }
+
+      if (pathname === '/api/wallet/topup/create-order' && request.method === 'POST') {
+        const payStat = paymentStatus(env);
+        if (payStat.status !== 'ACTIVE') return jsonResponse({ error: payStat.message }, 503);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const amount = Math.round(Number(body?.amount) * 100) / 100;
+        if (!Number.isFinite(amount) || amount < 10 || amount > 10000) {
+          return jsonResponse({ error: 'Top-up amount must be between ₹10 and ₹10,000.' }, 400);
+        }
+        const amountPaise = Math.round(amount * 100);
+        const txId = `wtx_${randomHex(8)}`;
+        const authHeader = Buffer.from(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`).toString('base64');
+        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+          method: 'POST',
+          headers: { Authorization: `Basic ${authHeader}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount: amountPaise, currency: payStat.currency, receipt: txId.slice(0, 40), notes: { purpose: 'WALLET_TOPUP', userId: auth.user.id } }),
+        });
+        const rzpData = (await rzpRes.json().catch(() => ({}))) as any;
+        if (!rzpRes.ok || !rzpData?.id) return jsonResponse({ error: rzpData?.error?.description || 'Failed to create Razorpay wallet order' }, 502);
+
+        const now = Date.now();
+        await db
+          .prepare("INSERT INTO wallet_transactions (id, user_id, type, amount, status, payment_method, razorpay_order_id, description, created_at, updated_at) VALUES (?, ?, 'TOPUP', ?, 'PENDING', 'RAZORPAY_UPI', ?, 'Wallet top-up via Razorpay', ?, ?)")
+          .bind(txId, auth.user.id, amount, String(rzpData.id), now, now)
+          .run();
+
+        return jsonResponse({
+          keyId: payStat.keyId,
+          razorpayOrderId: String(rzpData.id),
+          amountPaise,
+          currency: payStat.currency,
+          transactionId: txId,
+          prefill: { name: auth.user.name, email: auth.user.email, contact: auth.user.phoneNumber || '' },
+        });
+      }
+
+      if (pathname === '/api/wallet/topup/verify' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as any;
+        const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = body;
+        const keyId = (env.RAZORPAY_KEY_ID || '').trim();
+        const keySecret = (env.RAZORPAY_KEY_SECRET || '').trim();
+        if (!keyId || !keySecret || !razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+          return jsonResponse({ error: 'Missing wallet payment verification fields' }, 400);
+        }
+        const expected = crypto.createHmac('sha256', keySecret).update(`${razorpayOrderId}|${razorpayPaymentId}`).digest('hex');
+        if (!safeEqual(expected, String(razorpaySignature))) return jsonResponse({ error: 'Invalid Razorpay signature' }, 400);
+
+        const tx = await db.prepare('SELECT * FROM wallet_transactions WHERE razorpay_order_id = ? AND user_id = ?').bind(String(razorpayOrderId), auth.user.id).first<Record<string, unknown>>();
+        if (!tx) return jsonResponse({ error: 'Wallet transaction not found' }, 404);
+        if (tx.status === 'COMPLETED') {
+          const acc = await db.prepare('SELECT balance FROM wallet_accounts WHERE user_id = ?').bind(auth.user.id).first<{ balance: number }>();
+          return jsonResponse({ success: true, status: 'COMPLETED', balance: Number(acc?.balance || 0) });
+        }
+
+        const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const rzpPayRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(String(razorpayPaymentId))}`, {
+          headers: { Authorization: `Basic ${authHeader}` },
+        }).catch(() => null);
+        const rzpPay = rzpPayRes && rzpPayRes.ok ? ((await rzpPayRes.json().catch(() => ({}))) as any) : null;
+        const expectedPaise = Math.round(Number(tx.amount) * 100);
+        const serverCaptured = Boolean(rzpPay && rzpPay.id === razorpayPaymentId && rzpPay.order_id === razorpayOrderId && Number(rzpPay.amount) === expectedPaise && rzpPay.status === 'captured');
+        if (!serverCaptured) return jsonResponse({ success: true, status: 'PENDING', message: 'Awaiting Razorpay capture confirmation' });
+
+        const now = Date.now();
+        await db.batch([
+          db.prepare("UPDATE wallet_transactions SET status = 'COMPLETED', razorpay_payment_id = ?, razorpay_signature = ?, updated_at = ? WHERE id = ? AND status = 'PENDING'").bind(String(razorpayPaymentId), String(razorpaySignature), now, String(tx.id)),
+          db.prepare('INSERT INTO wallet_accounts (user_id, balance, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance, updated_at = excluded.updated_at').bind(auth.user.id, Number(tx.amount), now),
+        ]);
+        const acc = await db.prepare('SELECT balance FROM wallet_accounts WHERE user_id = ?').bind(auth.user.id).first<{ balance: number }>();
+        await logAudit(db, { actorId: auth.user.id, actorRole: auth.user.role, action: 'WALLET_TOPUP_COMPLETED', entityType: 'wallet_transactions', entityId: String(tx.id), details: { amount: Number(tx.amount), razorpayPaymentId }, ip });
+        return jsonResponse({ success: true, status: 'COMPLETED', balance: Number(acc?.balance || 0) });
       }
 
       // Razorpay create-order & verify
@@ -1316,6 +1435,15 @@ export default {
           ];
           for (const it of items.results || []) {
             stmts.push(db.prepare('UPDATE inventory SET reserved_quantity = MAX(0, reserved_quantity - ?), version = version + 1, updated_at = ? WHERE food_item_id = ?').bind(it.quantity, now, it.food_item_id));
+          }
+          if (orderRow.payment_method === 'WALLET' && orderRow.payment_status === 'PAID') {
+            const refundAmt = Number(orderRow.total_amount);
+            const refundRef = `WREF-${String(orderRow.short_code)}`;
+            stmts.push(
+              db.prepare('INSERT INTO wallet_accounts (user_id, balance, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET balance = balance + excluded.balance, updated_at = excluded.updated_at').bind(String(orderRow.user_id), refundAmt, now),
+              db.prepare("INSERT INTO wallet_transactions (id, user_id, type, amount, status, payment_method, description, created_at, updated_at) VALUES (?, ?, 'REFUND', ?, 'COMPLETED', 'WALLET', ?, ?, ?)").bind(`wtx_${randomHex(8)}`, String(orderRow.user_id), refundAmt, `Refund for cancelled order ${String(orderRow.short_code)}`, now, now),
+              db.prepare("UPDATE orders SET refund_status = 'PROCESSED', refund_id = ?, payment_status = 'REFUNDED', updated_at = ? WHERE id = ?").bind(refundRef, now, orderId)
+            );
           }
           await db.batch(stmts);
           const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
