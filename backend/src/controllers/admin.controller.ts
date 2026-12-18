@@ -42,6 +42,17 @@ export class AdminController {
         FROM users
       `).get() as Record<string, number>;
 
+      const revenueStats = db.prepare(`
+        SELECT
+          COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') THEN total_amount ELSE 0 END), 0) as totalPaid,
+          COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, 'COUNTER')) IN ('CASH', 'COUNTER_CASH', 'COUNTER') THEN total_amount ELSE 0 END), 0) as cash,
+          COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, '')) IN ('UPI', 'COUNTER_UPI', 'RAZORPAY') THEN total_amount ELSE 0 END), 0) as upi,
+          COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, '')) = 'WALLET' THEN total_amount ELSE 0 END), 0) as wallet,
+          COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, 'COUNTER')) NOT IN ('CASH', 'COUNTER_CASH', 'COUNTER', 'UPI', 'COUNTER_UPI', 'RAZORPAY', 'WALLET') THEN total_amount ELSE 0 END), 0) as other,
+          COALESCE(SUM(CASE WHEN payment_status NOT IN ('PAID', 'FAILED', 'REFUNDED') AND status NOT IN ('Cancelled', 'Expired', 'Collected', 'Refunded') THEN total_amount ELSE 0 END), 0) as pending
+        FROM orders
+      `).get() as Record<string, number>;
+
       res.json({
         orders: {
           total: Number(orderStats.totalOrders || 0),
@@ -50,6 +61,14 @@ export class AdminController {
           cancelled: Number(orderStats.cancelledOrders || 0),
           expired: Number(orderStats.expiredOrders || 0),
           collectedOrderValue: Number(orderStats.collectedOrderValue || 0),
+        },
+        revenue: {
+          totalPaid: Number(revenueStats.totalPaid || 0),
+          cash: Number(revenueStats.cash || 0),
+          upi: Number(revenueStats.upi || 0),
+          wallet: Number(revenueStats.wallet || 0),
+          other: Number(revenueStats.other || 0),
+          pending: Number(revenueStats.pending || 0),
         },
         inventory: {
           totalItems: Number(invStats.totalItems || 0),

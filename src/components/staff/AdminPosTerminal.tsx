@@ -3,7 +3,7 @@ import { FoodItem, Order } from '../../types';
 import { serverApi, ServerOrder } from '../../services/api/serverApi';
 import {
   Search, Plus, Minus, Trash2, Printer, CheckCircle2,
-  Banknote, Smartphone, ChefHat, PackageCheck, Receipt, Loader2, X
+  Banknote, Smartphone, ChefHat, PackageCheck, Receipt, Loader2, X, QrCode
 } from 'lucide-react';
 import { BillQrCode } from '../common/BillQrCode';
 
@@ -31,6 +31,61 @@ export const AdminPosTerminal: React.FC<AdminPosTerminalProps> = ({
   const [fulfillmentMode, setFulfillmentMode] = useState<'KITCHEN_QUEUE' | 'INSTANT_HANDOVER'>('KITCHEN_QUEUE');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<ServerOrder | null>(null);
+  const [cashScanInput, setCashScanInput] = useState('');
+  const [scanningCash, setScanningCash] = useState(false);
+  const [scannedCashOrder, setScannedCashOrder] = useState<ServerOrder | null>(null);
+  const [acceptingCashId, setAcceptingCashId] = useState<string | null>(null);
+
+  const pendingCashOrders = useMemo(
+    () =>
+      orders.filter((o) => {
+        const method = String(o.paymentMethod || 'COUNTER').toUpperCase();
+        const payStatus = String(o.paymentStatus || 'PENDING').toUpperCase();
+        const st = String(o.status || '');
+        return (
+          ['COUNTER', 'COUNTER_CASH', 'CASH'].includes(method) &&
+          payStatus !== 'PAID' &&
+          !['Cancelled', 'Expired', 'Payment Failed', 'Refunded'].includes(st)
+        );
+      }),
+    [orders]
+  );
+
+  const handleLookupCashOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ref = cashScanInput.trim();
+    if (!ref || scanningCash) return;
+    setScanningCash(true);
+    try {
+      const found = await serverApi.lookupOrderByRef(ref);
+      setScannedCashOrder(found);
+      setCashScanInput('');
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Order not found for scanned QR/reference');
+      setScannedCashOrder(null);
+    } finally {
+      setScanningCash(false);
+    }
+  };
+
+  const handleAcceptCash = async (orderId: string, expectedVersion?: number) => {
+    if (acceptingCashId) return;
+    setAcceptingCashId(orderId);
+    try {
+      const updated = await serverApi.acceptCashOrder(orderId, expectedVersion);
+      setScannedCashOrder(null);
+      setReceipt(updated);
+      onNotify(
+        'success',
+        `Cash accepted & order confirmed: ${updated.shortCode || updated.id} (₹${updated.totalAmount} • ${updated.status})`
+      );
+      await onOrderCreated();
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Failed to accept cash');
+    } finally {
+      setAcceptingCashId(null);
+    }
+  };
 
   const categories = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -163,6 +218,131 @@ export const AdminPosTerminal: React.FC<AdminPosTerminalProps> = ({
           <span className="text-xs text-zinc-500 block">Total POS Revenue</span>
           <span className="text-xl font-bold tabular-nums">₹{todayPosStats.total}</span>
         </div>
+      </div>
+
+      {/* Pending Cash Orders (Student / Faculty Counter Payments) */}
+      <div className="p-4 rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 space-y-3">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400 flex items-center justify-center">
+              <QrCode className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold">
+                Pending Cash Orders ({pendingCashOrders.length})
+              </h3>
+              <p className="text-xs text-zinc-500">
+                Scan Student / Faculty Bill QR or select an order below to accept cash and confirm into Kitchen.
+              </p>
+            </div>
+          </div>
+
+          <form onSubmit={handleLookupCashOrder} className="flex gap-2 w-full md:w-auto">
+            <input
+              type="text"
+              value={cashScanInput}
+              onChange={(e) => setCashScanInput(e.target.value)}
+              placeholder="Scan Bill QR, CC-XXXXXX, or ARR-..."
+              className="flex-1 md:w-72 px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs font-mono"
+            />
+            <button
+              type="submit"
+              disabled={scanningCash || !cashScanInput.trim()}
+              className="px-3 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {scanningCash ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+              <span>Find Order</span>
+            </button>
+          </form>
+        </div>
+
+        {scannedCashOrder && (
+          <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div className="space-y-1 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-sm">{scannedCashOrder.shortCode || scannedCashOrder.id}</span>
+                <span className="px-2 py-0.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 font-medium">
+                  {scannedCashOrder.userName}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-200/70 dark:bg-amber-900/50 text-amber-900 dark:text-amber-200 font-semibold">
+                  {scannedCashOrder.paymentMethod} • {scannedCashOrder.paymentStatus}
+                </span>
+              </div>
+              <p className="text-zinc-600 dark:text-zinc-300">
+                {scannedCashOrder.items?.map((i) => `${i.name} ×${i.quantity}`).join(', ')}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-base font-bold tabular-nums">₹{scannedCashOrder.totalAmount}</span>
+              {scannedCashOrder.paymentStatus !== 'PAID' ? (
+                <button
+                  type="button"
+                  disabled={acceptingCashId === scannedCashOrder.id}
+                  onClick={() => handleAcceptCash(scannedCashOrder.id, scannedCashOrder.version)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {acceptingCashId === scannedCashOrder.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Banknote className="w-3.5 h-3.5" />
+                  )}
+                  <span>Accept Cash &amp; Confirm</span>
+                </button>
+              ) : (
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-xs font-semibold">
+                  Already Paid
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setScannedCashOrder(null)}
+                className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:bg-white dark:hover:bg-zinc-800 cursor-pointer"
+                aria-label="Dismiss scanned order"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {pendingCashOrders.length > 0 ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5 max-h-60 overflow-y-auto">
+            {pendingCashOrders.map((o) => (
+              <div
+                key={o.id}
+                className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40 flex flex-col justify-between gap-2"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-xs tabular-nums">{o.shortCode || o.id}</span>
+                    <span className="text-xs font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                      ₹{o.totalAmount}
+                    </span>
+                  </div>
+                  <p className="text-xs font-medium text-zinc-700 dark:text-zinc-200 mt-0.5">{o.userName}</p>
+                  <p className="text-[11px] text-zinc-500 truncate mt-0.5">
+                    {o.items?.map((i) => `${i.name} ×${i.quantity}`).join(', ')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={acceptingCashId === o.id}
+                  onClick={() => handleAcceptCash(o.id, o.version)}
+                  className="w-full py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {acceptingCashId === o.id ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Banknote className="w-3.5 h-3.5" />
+                  )}
+                  <span>Accept ₹{o.totalAmount} Cash &amp; Confirm</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-zinc-500">No pending counter cash orders waiting for payment.</p>
+        )}
       </div>
 
       {/* Main 2-Column POS Terminal */}

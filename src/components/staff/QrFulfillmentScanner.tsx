@@ -145,6 +145,50 @@ export const QrFulfillmentScanner: React.FC<QrFulfillmentScannerProps> = ({
     }
   };
 
+  const statusRank = (s?: string): number => {
+    const val = String(s || '').toLowerCase();
+    if (val === 'arrived') return 1;
+    if (val === 'preparing') return 2;
+    if (val === 'ready') return 3;
+    if (val === 'collected' || val === 'completed') return 4;
+    return 0; // Booked / Pending
+  };
+
+  const isTerminalClosed = (s?: string): boolean => {
+    const val = String(s || '').toLowerCase();
+    return val === 'cancelled' || val === 'expired';
+  };
+
+  const isOrderCollected = Boolean(scannedOrder && statusRank(scannedOrder.status) >= 4);
+  const isOrderClosed = Boolean(scannedOrder && isTerminalClosed(scannedOrder.status));
+
+  const effectiveSelectedRank = (() => {
+    if (!scannedOrder) return 0;
+    const selectedItems = scannedOrder.items.filter((i: any) => selectedFoodIds.includes(i.foodId));
+    const targetItems = selectedItems.length > 0 ? selectedItems : scannedOrder.items;
+    if (targetItems.length === 0) return statusRank(scannedOrder.status);
+    return Math.min(
+      ...targetItems.map((item: any) =>
+        statusRank(item.itemStatus || scannedOrder.itemStatuses?.[item.foodId] || scannedOrder.status)
+      )
+    );
+  })();
+
+  const stages: Array<{
+    key: 'Arrived' | 'Preparing' | 'Ready' | 'Collected';
+    label: string;
+    rank: number;
+    icon: any;
+    activeClass: string;
+  }> = [
+    { key: 'Arrived', label: 'Arrive', rank: 1, icon: KeyRound, activeClass: 'bg-zinc-800 hover:bg-zinc-900 text-white' },
+    { key: 'Preparing', label: 'Prepare', rank: 2, icon: Flame, activeClass: 'bg-amber-600 hover:bg-amber-700 text-white' },
+    { key: 'Ready', label: 'Ready', rank: 3, icon: PackageCheck, activeClass: 'bg-emerald-600 hover:bg-emerald-700 text-white' },
+    { key: 'Collected', label: 'Deliver (Collect)', rank: 4, icon: CheckCircle2, activeClass: 'bg-orange-700 hover:bg-orange-800 text-white' },
+  ];
+
+  const nextStage = stages.find((st) => st.rank === effectiveSelectedRank + 1) || null;
+
   return (
     <div className="space-y-5">
       <div className="p-5 rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 space-y-4">
@@ -235,42 +279,49 @@ export const QrFulfillmentScanner: React.FC<QrFulfillmentScannerProps> = ({
                 {scannedOrder.userName} • ₹{scannedOrder.totalAmount} • {scannedOrder.id}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={toggleAll}
-              className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
-            >
-              {selectedFoodIds.length === scannedOrder.items.length ? (
-                <CheckSquare className="w-3.5 h-3.5 text-orange-700" />
-              ) : (
-                <Square className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {selectedFoodIds.length === scannedOrder.items.length ? 'Deselect All' : 'Select All Items'}
-              </span>
-            </button>
+            {!isOrderCollected && !isOrderClosed && (
+              <button
+                type="button"
+                onClick={toggleAll}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                {selectedFoodIds.length === scannedOrder.items.length ? (
+                  <CheckSquare className="w-3.5 h-3.5 text-orange-700" />
+                ) : (
+                  <Square className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {selectedFoodIds.length === scannedOrder.items.length ? 'Deselect All' : 'Select All Items'}
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="space-y-2">
             {scannedOrder.items.map((item: any) => {
               const checked = selectedFoodIds.includes(item.foodId);
               const itemStatus = item.itemStatus || scannedOrder.itemStatuses?.[item.foodId] || scannedOrder.status;
+              const locked = isOrderCollected || isOrderClosed;
               return (
                 <label
                   key={item.foodId}
-                  className={`flex items-center justify-between gap-3 p-3 rounded-xl border text-xs cursor-pointer transition-colors ${
-                    checked
-                      ? 'border-orange-600 bg-orange-50/60 dark:bg-orange-950/20'
-                      : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900'
+                  className={`flex items-center justify-between gap-3 p-3 rounded-xl border text-xs transition-colors ${
+                    locked
+                      ? 'border-zinc-200 dark:border-zinc-800 bg-zinc-50/60 dark:bg-zinc-900/40 cursor-default'
+                      : checked
+                      ? 'border-orange-600 bg-orange-50/60 dark:bg-orange-950/20 cursor-pointer'
+                      : 'border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-900 cursor-pointer'
                   }`}
                 >
                   <div className="flex items-center gap-3">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleItem(item.foodId)}
-                      className="w-4 h-4 accent-orange-700"
-                    />
+                    {!locked && (
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleItem(item.foodId)}
+                        className="w-4 h-4 accent-orange-700"
+                      />
+                    )}
                     <div>
                       <p className="font-semibold text-sm">{item.quantity}x {item.name}</p>
                       <p className="text-[11px] text-zinc-500 tabular-nums">₹{item.price} each • Line: ₹{item.lineTotal}</p>
@@ -284,49 +335,59 @@ export const QrFulfillmentScanner: React.FC<QrFulfillmentScannerProps> = ({
             })}
           </div>
 
-          <div className="pt-2 space-y-2">
-            <p className="text-[11px] font-medium text-zinc-500">
-              Update selected ({selectedFoodIds.length}/{scannedOrder.items.length}) or all items:
-            </p>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <button
-                type="button"
-                disabled={Boolean(updatingStage)}
-                onClick={() => handleFulfill('Arrived')}
-                className="py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-900 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                <span>Arrive</span>
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(updatingStage)}
-                onClick={() => handleFulfill('Preparing')}
-                className="py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-              >
-                <Flame className="w-3.5 h-3.5" />
-                <span>Prepare</span>
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(updatingStage)}
-                onClick={() => handleFulfill('Ready')}
-                className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-              >
-                <PackageCheck className="w-3.5 h-3.5" />
-                <span>Ready</span>
-              </button>
-              <button
-                type="button"
-                disabled={Boolean(updatingStage)}
-                onClick={() => handleFulfill('Collected')}
-                className="py-2.5 px-3 rounded-xl bg-orange-700 hover:bg-orange-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Deliver</span>
-              </button>
+          {isOrderCollected ? (
+            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <div>
+                  <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200">Collected</p>
+                  <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                    All items in this order have been collected and delivered.
+                  </p>
+                </div>
+              </div>
+              <span className="px-3 py-1 rounded-full bg-emerald-700 text-white text-xs font-semibold">
+                Collected
+              </span>
             </div>
-          </div>
+          ) : isOrderClosed ? (
+            <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 text-xs font-semibold text-rose-700 dark:text-rose-300">
+              Order is {scannedOrder.status} — no fulfillment actions available.
+            </div>
+          ) : (
+            <div className="pt-2 space-y-2.5">
+              <p className="text-[11px] font-medium text-zinc-500">
+                Selected ({selectedFoodIds.length}/{scannedOrder.items.length}) • Completed steps are disabled; next step:{' '}
+                <strong className="text-zinc-900 dark:text-zinc-100">{nextStage ? nextStage.label : 'None'}</strong>
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {stages.map((st) => {
+                  const Icon = st.icon;
+                  const isCompleted = st.rank <= effectiveSelectedRank;
+                  const isNext = nextStage?.key === st.key;
+                  const isDisabled = Boolean(updatingStage) || !isNext || selectedFoodIds.length === 0;
+                  return (
+                    <button
+                      key={st.key}
+                      type="button"
+                      disabled={isDisabled}
+                      onClick={() => handleFulfill(st.key)}
+                      className={`py-2.5 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                        isCompleted
+                          ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900 opacity-60 cursor-not-allowed'
+                          : isNext
+                          ? `${st.activeClass} ring-2 ring-orange-500/40 cursor-pointer disabled:opacity-50`
+                          : 'bg-zinc-100 dark:bg-zinc-800/70 text-zinc-400 dark:text-zinc-500 border border-zinc-200 dark:border-zinc-800 cursor-not-allowed'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{isCompleted ? `${st.label} ✓` : st.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

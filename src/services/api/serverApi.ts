@@ -268,6 +268,14 @@ export const serverApi = {
     return data.order;
   },
 
+  async acceptCashOrder(orderId: string, expectedVersion?: number): Promise<ServerOrder> {
+    const data = await apiRequest<{ order: ServerOrder }>(`/api/orders/${encodeURIComponent(orderId)}/accept-cash`, {
+      method: 'POST',
+      body: JSON.stringify({ expectedVersion }),
+    });
+    return data.order;
+  },
+
   async createOrder(
     items: Array<{ foodId: string; quantity: number }>,
     idempotencyKey: string,

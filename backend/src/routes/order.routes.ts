@@ -24,5 +24,6 @@ router.post('/:id/ready', requireRole(STAFF_ROLES), OrderController.markReady);
 router.post('/:id/verify-collection', requireRole(STAFF_ROLES), OrderController.verifyCollection);
 router.post('/:id/reactivate', requireRole(ADMIN_ROLES), OrderController.reactivateOrder);
 router.post('/:id/fulfill-items', requireRole(STAFF_ROLES), OrderController.fulfillItems);
+router.post('/:id/accept-cash', requireRole(STAFF_ROLES), OrderController.acceptCash);
 
 export default router;

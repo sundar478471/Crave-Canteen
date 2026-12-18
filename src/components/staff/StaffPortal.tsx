@@ -8,7 +8,7 @@ import { QrFulfillmentScanner } from './QrFulfillmentScanner';
 import {
   ChefHat, LayoutDashboard, ClipboardList, KeyRound, Flame, PackageCheck,
   History, Utensils, Package, Users, ShieldCheck, LogOut, RefreshCw,
-  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw, Monitor, QrCode, Volume2, VolumeX, Hash
+  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw, Monitor, QrCode, Volume2, VolumeX, Hash, Search
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -56,6 +56,8 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   );
 
   const [activeTab, setActiveTab] = useState<PortalTab>('dashboard');
+  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'PENDING' | 'ARRIVED' | 'PREPARING' | 'READY' | 'COLLECTED' | 'CANCELLED' | 'EXPIRED'>('ALL');
+  const [historySearch, setHistorySearch] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [paymentGatewayStatus, setPaymentGatewayStatus] = useState<'ACTIVE' | 'DISABLED' | 'NOT_INTEGRATED'>('NOT_INTEGRATED');
@@ -88,7 +90,6 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   const [adminStats, setAdminStats] = useState<any>(null);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [usersList, setUsersList] = useState<User[]>([]);
-  const [movements, setMovements] = useState<any[]>([]);
   const [loadingAdmin, setLoadingAdmin] = useState(false);
 
   // Create food item modal
@@ -116,8 +117,6 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   const loadAdminData = useCallback(async () => {
     setLoadingAdmin(true);
     try {
-      const movs = await serverApi.getInventoryMovements(50);
-      setMovements(movs);
       if (isAdmin) {
         const [dash, logs, usrs] = await Promise.all([
           serverApi.getAdminDashboard(),
@@ -177,8 +176,76 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   const preparingOrders = orders.filter((o) => o.status === OrderStatus.PREPARING);
   const readyOrders = orders.filter((o) => o.status === OrderStatus.READY);
   const historyOrders = orders.filter((o) =>
-    [OrderStatus.COLLECTED, OrderStatus.COMPLETED, OrderStatus.CANCELLED, OrderStatus.EXPIRED].includes(o.status)
+    [OrderStatus.COLLECTED, OrderStatus.COMPLETED, OrderStatus.CANCELLED, OrderStatus.EXPIRED, OrderStatus.REFUNDED].includes(o.status)
   );
+
+  const historyGroups: Array<{
+    id: 'ALL' | 'PENDING' | 'ARRIVED' | 'PREPARING' | 'READY' | 'COLLECTED' | 'CANCELLED' | 'EXPIRED';
+    label: string;
+    match: (o: Order) => boolean;
+    badgeClass: string;
+  }> = [
+    {
+      id: 'ALL',
+      label: 'All Orders',
+      match: () => true,
+      badgeClass: 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200',
+    },
+    {
+      id: 'PENDING',
+      label: 'Pending',
+      match: (o) => [OrderStatus.BOOKED, OrderStatus.PENDING_PAYMENT, OrderStatus.PAID, OrderStatus.ACCEPTED].includes(o.status),
+      badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+    },
+    {
+      id: 'ARRIVED',
+      label: 'Arrive',
+      match: (o) => o.status === OrderStatus.ARRIVED,
+      badgeClass: 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300',
+    },
+    {
+      id: 'PREPARING',
+      label: 'Prepare',
+      match: (o) => o.status === OrderStatus.PREPARING,
+      badgeClass: 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300',
+    },
+    {
+      id: 'READY',
+      label: 'Ready',
+      match: (o) => o.status === OrderStatus.READY,
+      badgeClass: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300',
+    },
+    {
+      id: 'COLLECTED',
+      label: 'Collected / Deliver',
+      match: (o) => [OrderStatus.COLLECTED, OrderStatus.COMPLETED].includes(o.status),
+      badgeClass: 'bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300',
+    },
+    {
+      id: 'CANCELLED',
+      label: 'Cancel',
+      match: (o) => [OrderStatus.CANCELLED, OrderStatus.PAYMENT_FAILED, OrderStatus.REFUND_PENDING, OrderStatus.REFUNDED].includes(o.status),
+      badgeClass: 'bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300',
+    },
+    {
+      id: 'EXPIRED',
+      label: 'Expired',
+      match: (o) => o.status === OrderStatus.EXPIRED,
+      badgeClass: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+    },
+  ];
+
+  const activeHistoryGroup = historyGroups.find((g) => g.id === historyFilter) || historyGroups[0];
+  const filteredHistoryOrders = orders.filter((o) => {
+    if (!activeHistoryGroup.match(o)) return false;
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      o.id.toLowerCase().includes(q) ||
+      (o.shortCode || '').toLowerCase().includes(q) ||
+      (o.userName || '').toLowerCase().includes(q)
+    );
+  });
 
   const handleVerifyArrival = async (e: React.FormEvent, orderId?: string) => {
     e.preventDefault();
@@ -621,31 +688,78 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
             </div>
 
             {isAdmin && adminStats && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Orders (Database)</h3>
-                  <p className="text-sm">Total: <strong>{adminStats.orders.total}</strong></p>
-                  <p className="text-sm">Active: <strong>{adminStats.orders.active}</strong></p>
-                  <p className="text-sm">Collected: <strong>{adminStats.orders.completed}</strong></p>
-                  <p className="text-sm">Cancelled / Expired: <strong>{adminStats.orders.cancelled + adminStats.orders.expired}</strong></p>
+              <>
+                <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Revenue &amp; Collections by Payment Method</h3>
+                    <span className="text-xs text-slate-500">Paid &amp; Collected Orders</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50">
+                      <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Total Collected</p>
+                      <p className="text-lg font-bold tabular-nums text-emerald-900 dark:text-emerald-200 mt-0.5">
+                        ₹{Number(adminStats.revenue?.totalPaid ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-medium text-slate-500">Cash / Counter</p>
+                      <p className="text-lg font-bold tabular-nums mt-0.5">
+                        ₹{Number(adminStats.revenue?.cash ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-medium text-slate-500">UPI / Razorpay</p>
+                      <p className="text-lg font-bold tabular-nums text-indigo-700 dark:text-indigo-400 mt-0.5">
+                        ₹{Number(adminStats.revenue?.upi ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-medium text-slate-500">Campus Wallet</p>
+                      <p className="text-lg font-bold tabular-nums text-orange-700 dark:text-orange-400 mt-0.5">
+                        ₹{Number(adminStats.revenue?.wallet ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
+                      <p className="text-[11px] font-medium text-slate-500">Other</p>
+                      <p className="text-lg font-bold tabular-nums mt-0.5">
+                        ₹{Number(adminStats.revenue?.other ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50">
+                      <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400">Pending Payment</p>
+                      <p className="text-lg font-bold tabular-nums text-amber-900 dark:text-amber-200 mt-0.5">
+                        ₹{Number(adminStats.revenue?.pending ?? 0).toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                  </div>
                 </div>
-                <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Inventory Summary</h3>
-                  <p className="text-sm">Total Menu Items: <strong>{adminStats.inventory.totalItems}</strong></p>
-                  <p className="text-sm text-emerald-600">Available: <strong>{adminStats.inventory.availableItems}</strong></p>
-                  <p className="text-sm text-rose-600">Out of Stock: <strong>{adminStats.inventory.outOfStockItems}</strong></p>
-                  <p className="text-sm text-amber-600">Low Stock: <strong>{adminStats.inventory.lowStockItems}</strong></p>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Orders (Database)</h3>
+                    <p className="text-sm">Total: <strong>{adminStats.orders.total}</strong></p>
+                    <p className="text-sm">Active: <strong>{adminStats.orders.active}</strong></p>
+                    <p className="text-sm">Collected: <strong>{adminStats.orders.completed}</strong></p>
+                    <p className="text-sm">Cancelled / Expired: <strong>{adminStats.orders.cancelled + adminStats.orders.expired}</strong></p>
+                  </div>
+                  <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Inventory Summary</h3>
+                    <p className="text-sm">Total Menu Items: <strong>{adminStats.inventory.totalItems}</strong></p>
+                    <p className="text-sm text-emerald-600">Available: <strong>{adminStats.inventory.availableItems}</strong></p>
+                    <p className="text-sm text-rose-600">Out of Stock: <strong>{adminStats.inventory.outOfStockItems}</strong></p>
+                    <p className="text-sm text-amber-600">Low Stock: <strong>{adminStats.inventory.lowStockItems}</strong></p>
+                  </div>
+                  <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Users &amp; Integrations</h3>
+                    <p className="text-sm">Total Accounts: <strong>{adminStats.users.total}</strong></p>
+                    <p className="text-sm">Students / Faculty: <strong>{adminStats.users.customers}</strong></p>
+                    <p className="text-sm">Kitchen / Admin: <strong>{adminStats.users.staff}</strong></p>
+                    <p className="text-xs text-amber-600 font-semibold pt-1">
+                      Payment: {adminStats.integrations.payment.status}
+                    </p>
+                  </div>
                 </div>
-                <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">Users &amp; Integrations</h3>
-                  <p className="text-sm">Total Accounts: <strong>{adminStats.users.total}</strong></p>
-                  <p className="text-sm">Students / Faculty: <strong>{adminStats.users.customers}</strong></p>
-                  <p className="text-sm">Kitchen / Admin: <strong>{adminStats.users.staff}</strong></p>
-                  <p className="text-xs text-amber-600 font-semibold pt-1">
-                    Payment: {adminStats.integrations.payment.status}
-                  </p>
-                </div>
-              </div>
+              </>
             )}
           </div>
         )}
@@ -967,57 +1081,123 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
 
         {/* HISTORY */}
         {activeTab === 'history' && (
-          <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <tr>
-                  <th className="p-3">Order</th>
-                  <th className="p-3">Customer</th>
-                  <th className="p-3">Status</th>
-                  <th className="p-3">Total</th>
-                  <th className="p-3">Created</th>
-                  <th className="p-3">Details</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {historyOrders.map((o) => (
-                  <tr key={o.id}>
-                    <td className="p-3 font-medium tabular-nums">{o.shortCode || o.id}</td>
-                    <td className="p-3">{o.userName}</td>
-                    <td className="p-3">{o.status}</td>
-                    <td className="p-3 tabular-nums">₹{o.totalAmount}</td>
-                    <td className="p-3 tabular-nums">{new Date(o.createdAt).toLocaleString()}</td>
-                    <td className="p-3">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setInspectOrder(o)}
-                          className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                        >
-                          View
-                        </button>
-                        {isAdmin && o.status === OrderStatus.EXPIRED && (
-                          <button
-                            type="button"
-                            disabled={busyOrderId === o.id}
-                            onClick={() => handleReactivateOrder(o)}
-                            className="px-2.5 py-1 rounded-md bg-orange-700 hover:bg-orange-800 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            {busyOrderId === o.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
-                            <span>Reactivate</span>
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-                {historyOrders.length === 0 && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold">Order History &amp; Stage Breakdown</h3>
+                  <p className="text-xs text-slate-500">Filter orders by Pending, Arrive, Prepare, Ready, Collected / Deliver, Cancel, or Expired.</p>
+                </div>
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Search CC ref, order ID, customer..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-xs focus:outline-none focus:ring-2 focus:ring-orange-600/30"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {historyGroups.map((group) => {
+                  const count = orders.filter(group.match).length;
+                  const active = historyFilter === group.id;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      onClick={() => setHistoryFilter(group.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-orange-700 border-orange-700 text-white dark:bg-orange-600 dark:border-orange-600'
+                          : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span>{group.label}</span>
+                      <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular-nums ${active ? 'bg-white/20 text-white' : group.badgeClass}`}>
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
                   <tr>
-                    <td colSpan={5} className="p-6 text-center text-slate-500">No historical orders yet.</td>
+                    <th className="p-3">Order</th>
+                    <th className="p-3">Customer</th>
+                    <th className="p-3">Items</th>
+                    <th className="p-3">Status</th>
+                    <th className="p-3">Payment</th>
+                    <th className="p-3">Total</th>
+                    <th className="p-3">Created</th>
+                    <th className="p-3">Details</th>
                   </tr>
-                )}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredHistoryOrders.map((o) => {
+                    const statusStyle =
+                      historyGroups.find((g) => g.id !== 'ALL' && g.match(o))?.badgeClass ||
+                      'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
+                    return (
+                      <tr key={o.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                        <td className="p-3 font-medium tabular-nums">{o.shortCode || o.id}</td>
+                        <td className="p-3">{o.userName}</td>
+                        <td className="p-3 text-slate-500 max-w-[220px] truncate">
+                          {o.items?.map((i) => `${i.name} ×${i.quantity}`).join(', ') || '—'}
+                        </td>
+                        <td className="p-3">
+                          <span className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${statusStyle}`}>
+                            {o.status}
+                          </span>
+                        </td>
+                        <td className="p-3">
+                          <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                            {o.paymentMethod || 'COUNTER'} · {o.paymentStatus || 'PENDING'}
+                          </span>
+                        </td>
+                        <td className="p-3 tabular-nums font-medium">₹{o.totalAmount}</td>
+                        <td className="p-3 tabular-nums text-slate-500">{new Date(o.createdAt).toLocaleString()}</td>
+                        <td className="p-3">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setInspectOrder(o)}
+                              className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              View
+                            </button>
+                            {isAdmin && o.status === OrderStatus.EXPIRED && (
+                              <button
+                                type="button"
+                                disabled={busyOrderId === o.id}
+                                onClick={() => handleReactivateOrder(o)}
+                                className="px-2.5 py-1 rounded-md bg-orange-700 hover:bg-orange-800 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {busyOrderId === o.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+                                <span>Reactivate</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredHistoryOrders.length === 0 && (
+                    <tr>
+                      <td colSpan={8} className="p-6 text-center text-slate-500">
+                        No orders found in <span className="font-medium">{activeHistoryGroup.label}</span>.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
@@ -1159,22 +1339,6 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                 </tbody>
               </table>
             </div>
-
-            {movements.length > 0 && (
-              <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">Recent Inventory Movements</h4>
-                <div className="space-y-1 max-h-60 overflow-y-auto text-xs">
-                  {movements.map((m) => (
-                    <div key={m.id} className="flex justify-between py-1 border-b border-slate-100 dark:border-slate-800/60">
-                      <span>{m.food_name || m.food_item_id} • {m.reason}</span>
-                      <span className="font-mono">
-                        stock: {m.delta_stock >= 0 ? `+${m.delta_stock}` : m.delta_stock}, reserved: {m.delta_reserved >= 0 ? `+${m.delta_reserved}` : m.delta_reserved}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         )}
 

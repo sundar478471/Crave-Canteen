@@ -1430,4 +1430,92 @@ export class OrderService {
 
     return result;
   }
+
+  /**
+   * POS Counter Cash Acceptance: marks a pending counter/cash order as PAID (COUNTER_CASH)
+   * and confirms it into the Arrived kitchen queue if it was Booked.
+   */
+  static acceptCounterCash(
+    orderId: string,
+    expectedVersion: number | undefined,
+    staffUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const now = Date.now();
+
+    const updated = runTransaction((db) => {
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      if (!orderRow) {
+        throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+      }
+      if (expectedVersion !== undefined && Number(orderRow.version) !== expectedVersion) {
+        throw Object.assign(new Error('Order was modified concurrently. Please refresh.'), { statusCode: 409 });
+      }
+
+      const currentStatus = String(orderRow.status);
+      if (['Cancelled', 'Expired', 'Payment Failed', 'Refunded'].includes(currentStatus)) {
+        throw Object.assign(new Error(`Cannot accept cash for ${currentStatus} order`), { statusCode: 409 });
+      }
+
+      const currentPayStatus = String(orderRow.payment_status || 'PENDING').toUpperCase();
+      if (currentPayStatus === 'PAID') {
+        throw Object.assign(new Error('Order is already paid'), { statusCode: 409 });
+      }
+
+      const currentPayMethod = String(orderRow.payment_method || 'COUNTER').toUpperCase();
+      if (!['COUNTER', 'COUNTER_CASH', 'CASH'].includes(currentPayMethod)) {
+        throw Object.assign(
+          new Error(`Cash acceptance is only for counter/cash orders (current method: ${currentPayMethod})`),
+          { statusCode: 409 }
+        );
+      }
+
+      const nextStatus = currentStatus === 'Booked' ? 'Arrived' : currentStatus;
+
+      db.prepare(`
+        UPDATE orders
+        SET payment_method = 'COUNTER_CASH',
+            payment_status = 'PAID',
+            status = ?,
+            arrived_at = CASE WHEN status = 'Booked' THEN COALESCE(arrived_at, ?) ELSE arrived_at END,
+            version = version + 1,
+            updated_at = ?
+        WHERE id = ?
+      `).run(nextStatus, now, now, orderId);
+
+      if (currentStatus === 'Booked') {
+        db.prepare('UPDATE arrival_tokens SET used_at = COALESCE(used_at, ?) WHERE order_id = ?').run(now, orderId);
+      }
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `evt_${generateRandomHex(8)}`,
+        orderId,
+        currentStatus,
+        nextStatus,
+        staffUser.id,
+        staffUser.role,
+        'Counter cash accepted & order confirmed at POS',
+        now
+      );
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      const isAdmin = ['ADMIN', 'SUPER_ADMIN'].includes(staffUser.role.toUpperCase());
+      return hydrateOrder(db, refreshed, isAdmin || String(orderRow.user_id) === staffUser.id);
+    });
+
+    AuditService.log({
+      actorId: staffUser.id,
+      actorRole: staffUser.role,
+      action: 'POS_CASH_ACCEPTED',
+      entityType: 'orders',
+      entityId: orderId,
+      details: { totalAmount: updated.totalAmount, status: updated.status },
+      ipAddress,
+    });
+
+    return updated;
+  }
 }

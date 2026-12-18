@@ -757,6 +757,39 @@ async function main() {
     assert(cancelWalletOrd.status === 200 && cancelWalletOrd.data.order?.paymentStatus === 'REFUNDED', 'Cancelling WALLET Booked order refunds to wallet (REFUNDED)');
     const afterRefund = await apiCall(baseUrl, 'GET', '/api/wallet', studentJar);
     assert(Math.abs(afterRefund.data.balance - 500) < 0.01, 'Wallet balance restored after cancellation refund (500)');
+
+    // Pending Cash Order -> POS Scan & Accept Cash
+    const cashOrdRes = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'COUNTER',
+      idempotencyKey: `s7-cash-${Date.now()}`,
+    });
+    assert(
+      cashOrdRes.status === 201 && cashOrdRes.data.order?.paymentStatus !== 'PAID' && cashOrdRes.data.order?.status === 'Booked',
+      'Student Counter Cash order starts unpaid and Booked'
+    );
+    const cashOrdId = cashOrdRes.data.order.id;
+    const cashOrdShort = cashOrdRes.data.order.shortCode;
+
+    const studentAcceptCash = await apiCall(baseUrl, 'POST', `/api/orders/${cashOrdId}/accept-cash`, studentJar, {});
+    assert(studentAcceptCash.status === 403, 'Student cannot accept cash at POS (403)');
+
+    const lookupCash = await apiCall(baseUrl, 'GET', `/api/orders/lookup?ref=${encodeURIComponent(cashOrdShort)}`, adminJar);
+    assert(lookupCash.status === 200 && lookupCash.data.order?.id === cashOrdId, 'Admin looks up pending cash order by CC ref');
+
+    const acceptCash = await apiCall(baseUrl, 'POST', `/api/orders/${cashOrdId}/accept-cash`, adminJar, {
+      expectedVersion: lookupCash.data.order.version,
+    });
+    assert(
+      acceptCash.status === 200 &&
+        acceptCash.data.order?.paymentStatus === 'PAID' &&
+        acceptCash.data.order?.paymentMethod === 'COUNTER_CASH' &&
+        acceptCash.data.order?.status === 'Arrived',
+      'Admin accepts cash at POS -> marks PAID (COUNTER_CASH) and confirms to Arrived (200)'
+    );
+
+    const doubleCash = await apiCall(baseUrl, 'POST', `/api/orders/${cashOrdId}/accept-cash`, adminJar, {});
+    assert(doubleCash.status === 409, 'Double cash acceptance is rejected (409)');
   } finally {
     server.close();
     closeDatabase();

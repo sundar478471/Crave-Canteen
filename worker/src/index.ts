@@ -1361,7 +1361,7 @@ export default {
       }
 
       // Order-specific routes (/api/orders/:id/...)
-      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel|reactivate|fulfill-items))?$/);
+      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel|reactivate|fulfill-items|accept-cash))?$/);
       if (ordMatch) {
         const orderId = decodeURIComponent(ordMatch[1]);
         const action = ordMatch[2];
@@ -1573,6 +1573,50 @@ export default {
           const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
           return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, ADMIN_ROLES.has(auth.user.role.toUpperCase()) || String(orderRow.user_id) === auth.user.id) });
         }
+
+        if (action === 'accept-cash' && request.method === 'POST') {
+          if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+          const body = (await request.json().catch(() => ({}))) as any;
+          if (body.expectedVersion !== undefined && Number(orderRow.version) !== body.expectedVersion) {
+            return jsonResponse({ error: 'Order was modified concurrently. Please refresh.' }, 409);
+          }
+          const currentStatus = String(orderRow.status);
+          if (['Cancelled', 'Expired', 'Payment Failed', 'Refunded'].includes(currentStatus)) {
+            return jsonResponse({ error: `Cannot accept cash for ${currentStatus} order` }, 409);
+          }
+          const currentPayStatus = String(orderRow.payment_status || 'PENDING').toUpperCase();
+          if (currentPayStatus === 'PAID') {
+            return jsonResponse({ error: 'Order is already paid' }, 409);
+          }
+          const currentPayMethod = String(orderRow.payment_method || 'COUNTER').toUpperCase();
+          if (!['COUNTER', 'COUNTER_CASH', 'CASH'].includes(currentPayMethod)) {
+            return jsonResponse({ error: `Cash acceptance is only for counter/cash orders (current method: ${currentPayMethod})` }, 409);
+          }
+          const now = Date.now();
+          const nextStatus = currentStatus === 'Booked' ? 'Arrived' : currentStatus;
+          const stmts: D1PreparedStatement[] = [
+            db.prepare(`
+              UPDATE orders
+              SET payment_method = 'COUNTER_CASH',
+                  payment_status = 'PAID',
+                  status = ?,
+                  arrived_at = CASE WHEN status = 'Booked' THEN COALESCE(arrived_at, ?) ELSE arrived_at END,
+                  version = version + 1,
+                  updated_at = ?
+              WHERE id = ?
+            `).bind(nextStatus, now, now, orderId),
+            db.prepare('INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`evt_${randomHex(8)}`, orderId, currentStatus, nextStatus, auth.user.id, auth.user.role, 'Counter cash accepted & order confirmed at POS', now),
+          ];
+          if (currentStatus === 'Booked') {
+            stmts.push(
+              db.prepare('UPDATE arrival_tokens SET used_at = COALESCE(used_at, ?) WHERE order_id = ?').bind(now, orderId)
+            );
+          }
+          await db.batch(stmts);
+          await logAudit(db, { actorId: auth.user.id, actorRole: auth.user.role, action: 'POS_CASH_ACCEPTED', entityType: 'orders', entityId: orderId, details: { totalAmount: Number(orderRow.total_amount), status: nextStatus }, ip });
+          const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
+          return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, ADMIN_ROLES.has(auth.user.role.toUpperCase()) || String(orderRow.user_id) === auth.user.id) });
+        }
       }
 
       // Menu mutations (Staff/Admin)
@@ -1627,8 +1671,26 @@ export default {
         const o = await db.prepare("SELECT COUNT(*) as total, SUM(CASE WHEN status IN ('Booked','Arrived','Preparing','Ready') THEN 1 ELSE 0 END) as active, SUM(CASE WHEN status = 'Collected' THEN 1 ELSE 0 END) as completed, SUM(CASE WHEN status = 'Cancelled' THEN 1 ELSE 0 END) as cancelled, SUM(CASE WHEN status = 'Expired' THEN 1 ELSE 0 END) as expired FROM orders").first<Record<string, number>>();
         const i = await db.prepare('SELECT COUNT(*) as totalItems, SUM(CASE WHEN f.is_active = 1 AND (i.stock_quantity - i.reserved_quantity) > 0 THEN 1 ELSE 0 END) as availableItems, SUM(CASE WHEN (i.stock_quantity - i.reserved_quantity) <= 0 THEN 1 ELSE 0 END) as outOfStockItems, SUM(CASE WHEN (i.stock_quantity - i.reserved_quantity) > 0 AND (i.stock_quantity - i.reserved_quantity) <= i.low_stock_threshold THEN 1 ELSE 0 END) as lowStockItems FROM food_items f JOIN inventory i ON i.food_item_id = f.id').first<Record<string, number>>();
         const u = await db.prepare("SELECT COUNT(*) as total, SUM(CASE WHEN role_name IN ('STUDENT','FACULTY') THEN 1 ELSE 0 END) as customers, SUM(CASE WHEN role_name IN ('STAFF','KITCHEN_STAFF','COUNTER_STAFF','CANTEEN_MANAGER','ADMIN') THEN 1 ELSE 0 END) as staff FROM users").first<Record<string, number>>();
+        const rev = await db.prepare(`
+          SELECT
+            COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') THEN total_amount ELSE 0 END), 0) as totalPaid,
+            COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, 'COUNTER')) IN ('CASH', 'COUNTER_CASH', 'COUNTER') THEN total_amount ELSE 0 END), 0) as cash,
+            COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, '')) IN ('UPI', 'COUNTER_UPI', 'RAZORPAY') THEN total_amount ELSE 0 END), 0) as upi,
+            COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, '')) = 'WALLET' THEN total_amount ELSE 0 END), 0) as wallet,
+            COALESCE(SUM(CASE WHEN (payment_status = 'PAID' OR status = 'Collected') AND status NOT IN ('Cancelled', 'Expired', 'Refunded') AND payment_status NOT IN ('FAILED', 'REFUNDED') AND UPPER(COALESCE(payment_method, 'COUNTER')) NOT IN ('CASH', 'COUNTER_CASH', 'COUNTER', 'UPI', 'COUNTER_UPI', 'RAZORPAY', 'WALLET') THEN total_amount ELSE 0 END), 0) as other,
+            COALESCE(SUM(CASE WHEN payment_status NOT IN ('PAID', 'FAILED', 'REFUNDED') AND status NOT IN ('Cancelled', 'Expired', 'Collected', 'Refunded') THEN total_amount ELSE 0 END), 0) as pending
+          FROM orders
+        `).first<Record<string, number>>();
         return jsonResponse({
           orders: { total: Number(o?.total || 0), active: Number(o?.active || 0), completed: Number(o?.completed || 0), cancelled: Number(o?.cancelled || 0), expired: Number(o?.expired || 0) },
+          revenue: {
+            totalPaid: Number(rev?.totalPaid || 0),
+            cash: Number(rev?.cash || 0),
+            upi: Number(rev?.upi || 0),
+            wallet: Number(rev?.wallet || 0),
+            other: Number(rev?.other || 0),
+            pending: Number(rev?.pending || 0),
+          },
           inventory: { totalItems: Number(i?.totalItems || 0), availableItems: Number(i?.availableItems || 0), outOfStockItems: Number(i?.outOfStockItems || 0), lowStockItems: Number(i?.lowStockItems || 0) },
           users: { total: Number(u?.total || 0), customers: Number(u?.customers || 0), staff: Number(u?.staff || 0) },
           integrations: { payment: paymentStatus(env) },

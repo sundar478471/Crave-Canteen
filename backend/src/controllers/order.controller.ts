@@ -174,4 +174,18 @@ export class OrderController {
       next(e);
     }
   }
+
+  static acceptCash(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.acceptCounterCash(
+        String(req.params.id),
+        req.body?.expectedVersion,
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
 }
