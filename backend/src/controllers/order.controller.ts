@@ -131,4 +131,47 @@ export class OrderController {
       next(e);
     }
   }
+
+  static createPosOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.createPosOrder(
+        req.user!,
+        {
+          items: req.body?.items,
+          customerName: req.body?.customerName,
+          paymentMethod: req.body?.paymentMethod,
+          fulfillmentMode: req.body?.fulfillmentMode,
+          notes: req.body?.notes,
+        },
+        req.ip
+      );
+      res.status(201).json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static lookupByScanRef(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const ref = String(req.query?.ref || '');
+      const order = OrderService.lookupOrderByScanRef(ref, req.user!);
+      res.json({ order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static fulfillItems(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.fulfillOrderItems(
+        String(req.params.id),
+        { itemIds: req.body?.itemIds, targetStatus: req.body?.targetStatus },
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
 }

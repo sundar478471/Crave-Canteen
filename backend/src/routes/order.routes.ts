@@ -10,7 +10,9 @@ router.use(authMiddleware);
 router.use(csrfAndOriginMiddleware);
 
 router.get('/', OrderController.listOrders);
+router.get('/lookup', requireRole(STAFF_ROLES), OrderController.lookupByScanRef);
 router.post('/', OrderController.createOrder);
+router.post('/pos', requireRole(ADMIN_ROLES), OrderController.createPosOrder);
 router.post('/verify-arrival', requireRole(STAFF_ROLES), OrderController.verifyArrival);
 router.post('/verify-collection', requireRole(STAFF_ROLES), OrderController.verifyCollection);
 
@@ -21,5 +23,6 @@ router.post('/:id/prepare', requireRole(STAFF_ROLES), OrderController.startPrepa
 router.post('/:id/ready', requireRole(STAFF_ROLES), OrderController.markReady);
 router.post('/:id/verify-collection', requireRole(STAFF_ROLES), OrderController.verifyCollection);
 router.post('/:id/reactivate', requireRole(ADMIN_ROLES), OrderController.reactivateOrder);
+router.post('/:id/fulfill-items', requireRole(STAFF_ROLES), OrderController.fulfillItems);
 
 export default router;

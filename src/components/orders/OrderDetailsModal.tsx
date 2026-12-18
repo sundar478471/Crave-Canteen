@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Order, OrderStatus } from '../../types';
 import { serverApi } from '../../services/api/serverApi';
+import { BillQrCode } from '../common/BillQrCode';
 import {
   X, CheckCircle2, Clock, ChefHat, PackageCheck, AlertCircle,
   RotateCcw, KeyRound, Loader2, User as UserIcon, CreditCard, MapPin, Copy, Check
@@ -300,11 +301,24 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
             </button>
           )}
 
-          {/* Timeline */}
-          <div>
-            <h4 className="text-xs font-medium text-zinc-500 dark:text-zinc-400 mb-3">
-              Order Status Progression
-            </h4>
+          {/* Timeline & Bill QR */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <h4 className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  Order Status Progression
+                </h4>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  Bill QR for Kitchen scan &amp; item fulfillment
+                </p>
+              </div>
+              <BillQrCode
+                orderId={displayOrder.id}
+                shortCode={displayOrder.shortCode}
+                size={84}
+                label={displayOrder.shortCode || displayOrder.id}
+              />
+            </div>
 
             {isCancelled ? (
               <div className="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2">

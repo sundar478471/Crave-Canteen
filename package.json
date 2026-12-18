@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "@google/genai": "^1.38.0",
+    "@types/qrcode": "^1.5.6",
     "@zxing/browser": "^0.1.5",
     "@zxing/library": "^0.21.3",
     "cors": "^2.8.6",
@@ -32,6 +33,7 @@
     "lucide-react": "^0.563.0",
     "nodemailer": "^8.0.2",
     "pdfkit": "^0.18.0",
+    "qrcode": "^1.5.4",
     "react": "^19.2.4",
     "react-barcode": "^1.6.1",
     "react-dom": "^19.2.4",

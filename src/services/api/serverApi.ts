@@ -61,6 +61,7 @@ export interface ServerOrder extends Omit<Order, 'status'> {
   shortCode: string;
   status: string;
   version: number;
+  itemStatuses?: Record<string, string>;
   arrivedAt?: number | null;
   preparingAt?: number | null;
   readyAt?: number | null;
@@ -233,6 +234,37 @@ export const serverApi = {
 
   async getOrder(orderId: string): Promise<ServerOrder> {
     const data = await apiRequest<{ order: ServerOrder }>(`/api/orders/${encodeURIComponent(orderId)}`);
+    return data.order;
+  },
+
+  async lookupOrderByRef(ref: string): Promise<ServerOrder> {
+    const data = await apiRequest<{ order: ServerOrder }>(`/api/orders/lookup?ref=${encodeURIComponent(ref)}`);
+    return data.order;
+  },
+
+  async fulfillOrderItems(
+    orderId: string,
+    itemIds: string[],
+    targetStatus: 'Arrived' | 'Preparing' | 'Ready' | 'Collected'
+  ): Promise<ServerOrder> {
+    const data = await apiRequest<{ order: ServerOrder }>(`/api/orders/${encodeURIComponent(orderId)}/fulfill-items`, {
+      method: 'POST',
+      body: JSON.stringify({ itemIds, targetStatus }),
+    });
+    return data.order;
+  },
+
+  async createPosOrder(payload: {
+    items: Array<{ foodId: string; quantity: number }>;
+    customerName?: string;
+    paymentMethod?: 'COUNTER_CASH' | 'COUNTER_UPI';
+    fulfillmentMode?: 'KITCHEN_QUEUE' | 'INSTANT_HANDOVER';
+    notes?: string;
+  }): Promise<ServerOrder> {
+    const data = await apiRequest<{ order: ServerOrder }>('/api/orders/pos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
     return data.order;
   },
 

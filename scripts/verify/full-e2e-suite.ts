@@ -663,6 +663,58 @@ async function main() {
 
     const repeatReactivate = await apiCall(baseUrl, 'POST', `/api/orders/${s7ExpOrderId}/reactivate`, adminJar, {});
     assert(repeatReactivate.status === 409, 'Reactivating a non-Expired (Booked) order is rejected (409)');
+
+    // Admin POS Terminal: Kitchen Queue (Arrived + PAID) & Instant Handover (Collected + stock deducted)
+    const stuPosTry = await apiCall(baseUrl, 'POST', '/api/orders/pos', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+    });
+    assert(stuPosTry.status === 403, 'Student cannot create POS order via POST /api/orders/pos (403)');
+
+    const posQueueRes = await apiCall(baseUrl, 'POST', '/api/orders/pos', adminJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      customerName: 'Walk-in Test',
+      paymentMethod: 'COUNTER_CASH',
+      fulfillmentMode: 'KITCHEN_QUEUE',
+    });
+    assert(
+      posQueueRes.status === 201 &&
+        posQueueRes.data.order?.status === 'Arrived' &&
+        posQueueRes.data.order?.paymentStatus === 'PAID',
+      'Admin POS Kitchen Queue creates PAID Arrived order (201)'
+    );
+
+    const posHandoverRes = await apiCall(baseUrl, 'POST', '/api/orders/pos', adminJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'COUNTER_UPI',
+      fulfillmentMode: 'INSTANT_HANDOVER',
+    });
+    assert(
+      posHandoverRes.status === 201 &&
+        posHandoverRes.data.order?.status === 'Collected' &&
+        posHandoverRes.data.order?.paymentStatus === 'PAID',
+      'Admin POS Instant Handover creates PAID Collected order (201)'
+    );
+
+    // Bill QR Lookup & Item-by-Item Fulfillment (Arrive -> Prepare -> Ready -> Deliver)
+    const qrOrdRes = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'COUNTER',
+      idempotencyKey: `s7-qr-${Date.now()}`,
+    });
+    const qrOrderId = qrOrdRes.data.order.id as string;
+    const qrShortCode = qrOrdRes.data.order.shortCode as string;
+    const qrPayload = `CRAVE:BILL:${qrOrderId}:${qrShortCode}`;
+
+    const lookupRes = await apiCall(baseUrl, 'GET', `/api/orders/lookup?ref=${encodeURIComponent(qrPayload)}`, staffJar);
+    assert(lookupRes.status === 200 && lookupRes.data.order?.id === qrOrderId, 'Staff resolves Bill QR payload via GET /api/orders/lookup (200)');
+
+    for (const stage of ['Arrived', 'Preparing', 'Ready', 'Collected'] as const) {
+      const fRes = await apiCall(baseUrl, 'POST', `/api/orders/${qrOrderId}/fulfill-items`, staffJar, {
+        itemIds: [targetItem.id],
+        targetStatus: stage,
+      });
+      assert(fRes.status === 200 && fRes.data.order?.status === stage, `QR item fulfillment advances order to ${stage} (200)`);
+    }
   } finally {
     server.close();
     closeDatabase();

@@ -3,10 +3,12 @@ import { Order, OrderStatus, FoodItem, User, UserRole } from '../../types';
 import { serverApi } from '../../services/api/serverApi';
 import { ThemeSelector } from '../common/ThemeSelector';
 import { OrderDetailsModal } from '../orders/OrderDetailsModal';
+import { AdminPosTerminal } from './AdminPosTerminal';
+import { QrFulfillmentScanner } from './QrFulfillmentScanner';
 import {
   ChefHat, LayoutDashboard, ClipboardList, KeyRound, Flame, PackageCheck,
   History, Utensils, Package, Users, ShieldCheck, LogOut, RefreshCw,
-  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw
+  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw, Monitor, QrCode
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -26,6 +28,8 @@ interface StaffPortalProps {
 
 type PortalTab =
   | 'dashboard'
+  | 'pos'
+  | 'qr-scan'
   | 'incoming'
   | 'arrived'
   | 'preparing'
@@ -128,6 +132,12 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
       setLoadingAdmin(false);
     }
   }, [isAdmin]);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = setTimeout(() => setFeedback(null), 4500);
+    return () => clearTimeout(timer);
+  }, [feedback]);
 
   useEffect(() => {
     serverApi
@@ -378,6 +388,8 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
 
   const navItems: Array<{ id: PortalTab; label: string; count?: number; icon: any; adminOnly?: boolean }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'pos', label: 'POS Terminal', icon: Monitor, adminOnly: true },
+    { id: 'qr-scan', label: 'QR Scan & Fulfill', icon: QrCode },
     { id: 'incoming', label: 'Incoming (Booked)', count: bookedOrders.length, icon: ClipboardList },
     { id: 'arrived', label: 'Arrived', count: arrivedOrders.length, icon: KeyRound },
     { id: 'preparing', label: 'Preparing', count: preparingOrders.length, icon: Flame },
@@ -511,17 +523,22 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
         {feedback && (
           <div
             role="alert"
-            className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs font-semibold ${
+            className={`fixed top-4 right-4 z-50 w-[calc(100vw-2rem)] sm:w-auto max-w-md p-3.5 rounded-2xl border shadow-lg flex items-center justify-between gap-3 text-xs font-semibold animate-fadeIn ${
               feedback.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                ? 'bg-emerald-50 dark:bg-emerald-950/95 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-rose-50 dark:bg-rose-950/95 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
             }`}
           >
             <span className="flex items-center gap-2">
-              {feedback.type === 'success' ? <CheckCircle2 className="w-4 h-4" /> : <AlertCircle className="w-4 h-4" />}
-              {feedback.message}
+              {feedback.type === 'success' ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
+              <span>{feedback.message}</span>
             </span>
-            <button type="button" onClick={() => setFeedback(null)} aria-label="Dismiss notification">
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              aria-label="Dismiss notification"
+              className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+            >
               <X className="w-4 h-4" />
             </button>
           </div>
@@ -577,6 +594,30 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
               </div>
             )}
           </div>
+        )}
+
+        {/* ADMIN POS TERMINAL */}
+        {activeTab === 'pos' && isAdmin && (
+          <AdminPosTerminal
+            menuItems={menuItems}
+            orders={orders}
+            cashierName={currentUser?.name || 'Admin'}
+            onOrderCreated={async () => {
+              await (onRefreshData ? onRefreshData() : onUpdateStatus('', OrderStatus.BOOKED));
+              await loadAdminData();
+            }}
+            onNotify={(type, message) => setFeedback({ type, message })}
+          />
+        )}
+
+        {/* QR BILL SCANNER & ITEM FULFILLMENT */}
+        {activeTab === 'qr-scan' && (
+          <QrFulfillmentScanner
+            onOrderUpdated={async (orderId, nextStatus) => {
+              await onUpdateStatus(orderId, nextStatus);
+            }}
+            onNotify={(type, message) => setFeedback({ type, message })}
+          />
         )}
 
         {/* INCOMING (BOOKED) + ARRIVAL VERIFICATION */}

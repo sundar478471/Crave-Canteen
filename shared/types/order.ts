@@ -18,7 +18,7 @@ export const OrderStatus = {
 
 export type OrderStatus = typeof OrderStatus[keyof typeof OrderStatus] | string;
 
-export type PaymentMethod = 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET' | 'RAZORPAY' | 'NOT_INTEGRATED';
+export type PaymentMethod = 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET' | 'RAZORPAY' | 'COUNTER' | 'COUNTER_CASH' | 'COUNTER_UPI' | 'NOT_INTEGRATED';
 
 export interface OrderItem {
   foodId: string;

@@ -552,6 +552,12 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
                           {ord.items.map(i => `${i.quantity}x ${i.name}`).join(', ')}
                         </div>
 
+                        {ord.status === OrderStatus.BOOKED && ord.arrivalToken?.token && (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-orange-50 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/50 text-xs font-mono font-semibold text-orange-800 dark:text-orange-300">
+                            <span>Arrival Token: {ord.arrivalToken.token}</span>
+                          </div>
+                        )}
+
                         <div className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                           {new Date(ord.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
                         </div>

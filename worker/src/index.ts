@@ -439,6 +439,21 @@ async function hydrateOrder(db: D1Database, row: Record<string, unknown>, includ
     if (col) collectionToken = { token: String(col.token_value), expiresAt: Number(col.expires_at), usedAt: col.used_at ? Number(col.used_at) : null };
   }
 
+  let parsedItemStatuses: Record<string, string> = {};
+  for (const e of eventsRes.results || []) {
+    const noteStr = e.note ? String(e.note) : '';
+    if (noteStr.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(noteStr);
+        if (parsed?.type === 'ITEM_FULFILLMENT' && parsed.itemStatuses && typeof parsed.itemStatuses === 'object') {
+          parsedItemStatuses = parsed.itemStatuses;
+        }
+      } catch {
+        // ignore non-JSON notes
+      }
+    }
+  }
+
   return {
     id: orderId,
     shortCode: String(row.short_code),
@@ -467,14 +482,19 @@ async function hydrateOrder(db: D1Database, row: Record<string, unknown>, includ
     expiredAt: row.expired_at ? Number(row.expired_at) : null,
     expiresAt: Number(row.expires_at),
     updatedAt: Number(row.updated_at),
-    items: (itemsRes.results || []).map((i) => ({
-      id: String(i.id),
-      foodId: String(i.food_item_id),
-      name: String(i.item_name),
-      price: Number(i.unit_price),
-      quantity: Number(i.quantity),
-      lineTotal: Number(i.line_total),
-    })),
+    items: (itemsRes.results || []).map((i) => {
+      const fid = String(i.food_item_id);
+      return {
+        id: String(i.id),
+        foodId: fid,
+        name: String(i.item_name),
+        price: Number(i.unit_price),
+        quantity: Number(i.quantity),
+        lineTotal: Number(i.line_total),
+        itemStatus: parsedItemStatuses[fid] || String(row.status),
+      };
+    }),
+    itemStatuses: parsedItemStatuses,
     arrivalToken,
     collectionToken,
     events: (eventsRes.results || []).map((e) => ({
@@ -1021,6 +1041,114 @@ export default {
         return jsonResponse({ success: true, orderId, paymentStatus: nextOrderStatus, razorpayPaymentId });
       }
 
+      if (pathname === '/api/orders/pos' && request.method === 'POST') {
+        if (!ADMIN_ROLES.has(auth.user.role.toUpperCase())) return jsonResponse({ error: 'Forbidden' }, 403);
+        const body = (await request.json().catch(() => ({}))) as any;
+        if (!Array.isArray(body.items) || body.items.length === 0) return jsonResponse({ error: 'POS bill must contain at least one item' }, 400);
+
+        const qtyMap = new Map<string, number>();
+        for (const item of body.items) {
+          const fid = String(item?.foodId || '').trim();
+          const q = Number(item?.quantity);
+          if (!fid || !Number.isInteger(q) || q <= 0 || q > 50) return jsonResponse({ error: 'Invalid POS item quantity' }, 400);
+          qtyMap.set(fid, (qtyMap.get(fid) || 0) + q);
+        }
+
+        const paymentMethod = body.paymentMethod === 'COUNTER_UPI' ? 'COUNTER_UPI' : 'COUNTER_CASH';
+        const fulfillmentMode = body.fulfillmentMode === 'INSTANT_HANDOVER' ? 'INSTANT_HANDOVER' : 'KITCHEN_QUEUE';
+        const customerName = String(body.customerName || '').trim() || 'Walk-in Counter Customer';
+        const notes = String(body.notes || '').trim();
+        const now = Date.now();
+        const ttlMin = Math.max(1, Number(env.TOKEN_TTL_MINUTES || 15));
+        const expiresAt = now + ttlMin * 60 * 1000;
+        const orderId = `ORD-${now}-${randomHex(3).toUpperCase()}`;
+        const shortCode = `CC-${randomHex(3).toUpperCase()}`;
+
+        let totalAmount = 0;
+        const resolvedItems: Array<{ foodId: string; name: string; price: number; quantity: number; lineTotal: number }> = [];
+        for (const [foodId, quantity] of qtyMap.entries()) {
+          const row = await db
+            .prepare('SELECT f.id, f.name, f.price, f.is_available, f.is_active, i.stock_quantity, i.reserved_quantity FROM food_items f JOIN inventory i ON i.food_item_id = f.id WHERE f.id = ?')
+            .bind(foodId)
+            .first<Record<string, unknown>>();
+          if (!row) return jsonResponse({ error: `Food item '${foodId}' not found` }, 404);
+          if (!row.is_active || !row.is_available) return jsonResponse({ error: `Food item '${String(row.name)}' is currently unavailable` }, 409);
+          const avail = Number(row.stock_quantity) - Number(row.reserved_quantity);
+          if (avail < quantity) return jsonResponse({ error: `Insufficient stock for '${String(row.name)}' (available: ${Math.max(0, avail)}).` }, 409);
+          const price = Number(row.price);
+          const lineTotal = Math.round(price * quantity * 100) / 100;
+          totalAmount = Math.round((totalAmount + lineTotal) * 100) / 100;
+          resolvedItems.push({ foodId, name: String(row.name), price, quantity, lineTotal });
+        }
+
+        const targetStatus = fulfillmentMode === 'INSTANT_HANDOVER' ? 'Collected' : 'Arrived';
+        const collectedAt = fulfillmentMode === 'INSTANT_HANDOVER' ? now : null;
+        const stmts: D1PreparedStatement[] = [
+          db
+            .prepare(
+              `INSERT INTO orders (id, short_code, user_id, user_name, user_email, status, total_amount, payment_status, payment_method, payment_provider_ref, pickup_time_slot, pickup_location, cancellation_reason, version, created_at, arrived_at, collected_at, expires_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?, 'Counter Walk-in', 'POS Counter', ?, 1, ?, ?, ?, ?, ?)`
+            )
+            .bind(orderId, shortCode, auth.user.id, customerName, auth.user.email, targetStatus, totalAmount, paymentMethod, `POS-${shortCode}`, notes || null, now, now, collectedAt, expiresAt, now),
+          db
+            .prepare("INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)")
+            .bind(`evt_${randomHex(8)}`, orderId, targetStatus, auth.user.id, auth.user.role, `POS counter sale (${paymentMethod}, ${fulfillmentMode})`, now),
+        ];
+
+        for (const it of resolvedItems) {
+          if (fulfillmentMode === 'INSTANT_HANDOVER') {
+            stmts.push(
+              db.prepare('UPDATE inventory SET stock_quantity = stock_quantity - ?, version = version + 1, updated_at = ? WHERE food_item_id = ? AND (stock_quantity - reserved_quantity) >= ?').bind(it.quantity, now, it.foodId, it.quantity),
+              db.prepare("INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at) VALUES (?, ?, ?, 0, 'POS_SALE_COMPLETED', ?, ?, ?)").bind(`mov_${randomHex(8)}`, it.foodId, -it.quantity, orderId, auth.user.id, now)
+            );
+          } else {
+            stmts.push(
+              db.prepare('UPDATE inventory SET reserved_quantity = reserved_quantity + ?, version = version + 1, updated_at = ? WHERE food_item_id = ? AND (stock_quantity - reserved_quantity) >= ?').bind(it.quantity, now, it.foodId, it.quantity),
+              db.prepare("INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at) VALUES (?, ?, 0, ?, 'POS_ORDER_RESERVE', ?, ?, ?)").bind(`mov_${randomHex(8)}`, it.foodId, it.quantity, orderId, auth.user.id, now)
+            );
+          }
+          stmts.push(
+            db.prepare('INSERT INTO order_items (id, order_id, food_item_id, item_name, unit_price, quantity, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(`oi_${randomHex(8)}`, orderId, it.foodId, it.name, it.price, it.quantity, it.lineTotal)
+          );
+        }
+
+        await db.batch(stmts);
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'POS_ORDER_CREATED',
+          entityType: 'orders',
+          entityId: orderId,
+          details: { totalAmount, paymentMethod, fulfillmentMode },
+          ip,
+        });
+        const orderRow = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
+        return jsonResponse({ success: true, order: await hydrateOrder(db, orderRow!, true) }, 201);
+      }
+
+      if (pathname === '/api/orders/lookup' && request.method === 'GET') {
+        if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const rawRef = String(url.searchParams.get('ref') || '').trim();
+        if (!rawRef) return jsonResponse({ error: 'Scan reference is required' }, 400);
+        let candidate = rawRef;
+        if (rawRef.toUpperCase().startsWith('CRAVE:BILL:')) {
+          const parts = rawRef.split(':');
+          candidate = (parts[2] || parts[3] || '').trim();
+        }
+        const upper = candidate.toUpperCase();
+        let orderRow = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(candidate).first<Record<string, unknown>>();
+        if (!orderRow && /^CC-[A-Z0-9]{4,12}$/.test(upper)) {
+          orderRow = await db.prepare('SELECT * FROM orders WHERE UPPER(short_code) = ?').bind(upper).first<Record<string, unknown>>();
+        }
+        if (!orderRow && upper.startsWith('ARR-')) {
+          const arr = await db.prepare('SELECT order_id FROM arrival_tokens WHERE token_hash = ?').bind(sha256(upper)).first<{ order_id: string }>();
+          if (arr) orderRow = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(arr.order_id).first<Record<string, unknown>>();
+        }
+        if (!orderRow) return jsonResponse({ error: 'Order not found for scanned QR or reference.' }, 404);
+        const isAdmin = ADMIN_ROLES.has(auth.user.role.toUpperCase());
+        return jsonResponse({ order: await hydrateOrder(db, orderRow, isAdmin || String(orderRow.user_id) === auth.user.id) });
+      }
+
       // Kitchen verification & transitions
       if (pathname === '/api/orders/verify-arrival' && request.method === 'POST') {
         if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
@@ -1114,7 +1242,7 @@ export default {
       }
 
       // Order-specific routes (/api/orders/:id/...)
-      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel|reactivate))?$/);
+      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel|reactivate|fulfill-items))?$/);
       if (ordMatch) {
         const orderId = decodeURIComponent(ordMatch[1]);
         const action = ordMatch[2];
@@ -1236,6 +1364,86 @@ export default {
           });
           const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
           return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, true) });
+        }
+
+        if (action === 'fulfill-items' && request.method === 'POST') {
+          if (!isStaff) return jsonResponse({ error: 'Forbidden' }, 403);
+          const body = (await request.json().catch(() => ({}))) as any;
+          const stages = ['Booked', 'Arrived', 'Preparing', 'Ready', 'Collected'] as const;
+          const target = String(body.targetStatus || '') as (typeof stages)[number];
+          const targetIdx = stages.indexOf(target);
+          const itemIds: string[] = Array.isArray(body.itemIds) ? body.itemIds.map(String) : [];
+          if (targetIdx <= 0) return jsonResponse({ error: 'Invalid target fulfillment status' }, 400);
+          if (itemIds.length === 0) return jsonResponse({ error: 'Select at least one item to update' }, 400);
+
+          const currentOrderStatus = String(orderRow.status);
+          if (['Cancelled', 'Expired'].includes(currentOrderStatus)) {
+            return jsonResponse({ error: `Cannot fulfill items on a ${currentOrderStatus} order` }, 409);
+          }
+          if ((orderRow.payment_method === 'RAZORPAY' || orderRow.payment_status === 'FAILED') && orderRow.payment_status !== 'PAID') {
+            return jsonResponse({ error: `Cannot advance order: online payment is not confirmed (${String(orderRow.payment_status)}).` }, 409);
+          }
+
+          const hydratedBefore = await hydrateOrder(db, orderRow, false);
+          const itemMap: Record<string, string> = { ...(hydratedBefore.itemStatuses || {}) };
+          for (const it of hydratedBefore.items) {
+            if (!itemMap[it.foodId]) itemMap[it.foodId] = currentOrderStatus;
+          }
+          const validFoodIds = new Set(hydratedBefore.items.map((i) => i.foodId));
+          for (const fid of itemIds) {
+            if (!validFoodIds.has(fid)) return jsonResponse({ error: `Item '${fid}' does not belong to this order` }, 400);
+            const curIdx = stages.indexOf((itemMap[fid] || currentOrderStatus) as any);
+            if (curIdx > targetIdx) continue;
+            if (targetIdx - curIdx > 1 && currentOrderStatus === 'Booked' && target !== 'Arrived') {
+              return jsonResponse({ error: 'Arrival must be verified before starting preparation' }, 409);
+            }
+            itemMap[fid] = target;
+          }
+
+          const now = Date.now();
+          const stmts: D1PreparedStatement[] = [
+            db
+              .prepare('INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .bind(`evt_${randomHex(8)}`, orderId, currentOrderStatus, currentOrderStatus, auth.user.id, auth.user.role, JSON.stringify({ type: 'ITEM_FULFILLMENT', targetStatus: target, itemIds, itemStatuses: itemMap }), now),
+          ];
+
+          const minStageIdx = Math.min(...hydratedBefore.items.map((it) => Math.max(0, stages.indexOf((itemMap[it.foodId] || currentOrderStatus) as any))));
+          const currentOrderIdx = stages.indexOf(currentOrderStatus as any);
+          if (minStageIdx > currentOrderIdx) {
+            const nextOrderStatus = stages[minStageIdx];
+            if (nextOrderStatus === 'Arrived') {
+              stmts.push(
+                db.prepare('UPDATE arrival_tokens SET used_at = COALESCE(used_at, ?), used_by = COALESCE(used_by, ?) WHERE order_id = ?').bind(now, auth.user.id, orderId),
+                db.prepare("UPDATE orders SET status = 'Arrived', arrived_at = COALESCE(arrived_at, ?), version = version + 1, updated_at = ? WHERE id = ?").bind(now, now, orderId)
+              );
+            } else if (nextOrderStatus === 'Preparing') {
+              stmts.push(db.prepare("UPDATE orders SET status = 'Preparing', arrived_at = COALESCE(arrived_at, ?), preparing_at = COALESCE(preparing_at, ?), version = version + 1, updated_at = ? WHERE id = ?").bind(now, now, now, orderId));
+            } else if (nextOrderStatus === 'Ready') {
+              stmts.push(db.prepare("UPDATE orders SET status = 'Ready', arrived_at = COALESCE(arrived_at, ?), preparing_at = COALESCE(preparing_at, ?), ready_at = COALESCE(ready_at, ?), version = version + 1, updated_at = ? WHERE id = ?").bind(now, now, now, now, orderId));
+              const existingCol = await db.prepare('SELECT id FROM collection_tokens WHERE order_id = ?').bind(orderId).first();
+              if (!existingCol) {
+                const rawCol = `COL-${randomHex(6).toUpperCase()}`;
+                const ttlMin = Math.max(1, Number(env.TOKEN_TTL_MINUTES || 15));
+                stmts.push(db.prepare('INSERT INTO collection_tokens (id, order_id, token_hash, token_value, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(`col_${randomHex(8)}`, orderId, sha256(rawCol), rawCol, now + ttlMin * 60 * 1000, now));
+              }
+            } else if (nextOrderStatus === 'Collected') {
+              stmts.push(db.prepare('UPDATE collection_tokens SET used_at = COALESCE(used_at, ?), used_by = COALESCE(used_by, ?) WHERE order_id = ?').bind(now, auth.user.id, orderId));
+              for (const it of hydratedBefore.items) {
+                stmts.push(
+                  db.prepare('UPDATE inventory SET stock_quantity = MAX(0, stock_quantity - ?), reserved_quantity = MAX(0, reserved_quantity - ?), version = version + 1, updated_at = ? WHERE food_item_id = ?').bind(it.quantity, it.quantity, now, it.foodId)
+                );
+              }
+              stmts.push(db.prepare("UPDATE orders SET status = 'Collected', arrived_at = COALESCE(arrived_at, ?), preparing_at = COALESCE(preparing_at, ?), ready_at = COALESCE(ready_at, ?), collected_at = COALESCE(collected_at, ?), version = version + 1, updated_at = ? WHERE id = ?").bind(now, now, now, now, now, orderId));
+            }
+            stmts.push(
+              db.prepare('INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(`evt_${randomHex(8)}`, orderId, currentOrderStatus, nextOrderStatus, auth.user.id, auth.user.role, `All items marked ${nextOrderStatus} via QR scanner`, now)
+            );
+          }
+
+          await db.batch(stmts);
+          await logAudit(db, { actorId: auth.user.id, actorRole: auth.user.role, action: 'ORDER_ITEMS_FULFILLED', entityType: 'orders', entityId: orderId, details: { targetStatus: target, itemIds }, ip });
+          const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
+          return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, ADMIN_ROLES.has(auth.user.role.toUpperCase()) || String(orderRow.user_id) === auth.user.id) });
         }
       }
 

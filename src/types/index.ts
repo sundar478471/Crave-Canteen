@@ -282,7 +282,7 @@ export interface Order {
   estimatedFinishTime: number;
   pickupTimeSlot?: string;
   pickupLocation?: string;
-  paymentMethod?: 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET' | 'RAZORPAY' | 'NOT_INTEGRATED';
+  paymentMethod?: 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET' | 'RAZORPAY' | 'COUNTER' | 'COUNTER_CASH' | 'COUNTER_UPI' | 'NOT_INTEGRATED';
   paymentStatus?: 'PENDING' | 'PAID' | 'FAILED' | 'REFUNDED' | 'NOT_INTEGRATED';
   paymentProviderRef?: string | null;
   razorpayOrderId?: string | null;
