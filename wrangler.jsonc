@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cravecanteen",
+  "main": "worker/src/index.ts",
+  "compatibility_date": "2026-12-18",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    "NODE_ENV": "production",
+    "TOKEN_TTL_MINUTES": "15",
+    "SESSION_TTL_HOURS": "24",
+    "RAZORPAY_CURRENCY": "INR"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cravecanteen-db",
+      "database_id": "b974f3b4-3c07-4f4f-97a8-c62266634518",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { User } from '../../types';
 import { X, User as UserIcon, Mail, Phone, Building, Hash, Loader2, AlertCircle } from 'lucide-react';
-import { api } from '../../services/api/apiClient';
+import { serverApi } from '../../services/api/serverApi';
 
 interface EditProfileModalProps {
   isOpen: boolean;
@@ -43,14 +43,12 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
     setIsProcessing(true);
 
     try {
-      const updates: Partial<User> = {
+      const updatedUser = await serverApi.updateProfile({
         name: name.trim(),
         phoneNumber: phoneNumber.trim(),
         department: department.trim(),
-        ...(isFaculty ? { employeeId: employeeId.trim(), designation: designation.trim() } : { rollNumber: rollNumber.trim(), hostelBlock: hostelBlock.trim() })
-      };
-
-      const updatedUser = await api.updateUser(currentUser.id, updates);
+        ...(isFaculty ? { employeeId: employeeId.trim() } : { studentId: rollNumber.trim() })
+      });
       onUpdated(updatedUser);
       onClose();
     } catch (err: any) {

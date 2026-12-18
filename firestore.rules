@@ -1,48 +1,659 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {userId} (matches Firebase Auth UID)
+// Fields:
+//   - id: string (required, immutable, == userId, 1..128 chars)
+//   - uid: string (optional, immutable, 1..128 chars)
+//   - name: string (required, 1..100 chars)
+//   - username: string (optional, 1..60 chars)
+//   - email: string (required, valid email, <= 254 chars)
+//   - phoneNumber: string (optional, 1..30 chars)
+//   - role: string (required, enum: STUDENT, FACULTY, CUSTOMER, STAFF, KITCHEN, ADMIN, SUPER_ADMIN, CANTEEN_MANAGER, VENDOR_ADMIN, KITCHEN_STAFF, COUNTER_STAFF)
+//   - avatar: string (optional, <= 2048 chars)
+//   - rewardPoints: number (optional, 0..1000000, admin-only write)
+//   - walletBalance: number (optional, 0..1000000, admin-only write)
+//   - favorites: list (optional, <= 200 items)
+//   - status: string (optional, enum: ACTIVE, INACTIVE, SUSPENDED, PENDING, admin-only update)
+//   - permissions: map (optional, <= 30 keys, admin-only write)
+//   - accessLevel: string (optional, <= 50 chars, admin-only update)
+//   - createdBy, createdByName, updatedBy, updatedByName: string (optional, <= 128 chars)
+//   - createdAt, updatedAt, lastLoginAt: number (optional)
+//
+// Collection: menu
+// Document ID: {itemId}
+// Fields:
+//   - id: string (required, immutable, == itemId, 1..128 chars)
+//   - name: string (required, 1..150 chars)
+//   - description: string (optional, <= 1000 chars)
+//   - price: number (required, 0..100000)
+//   - category: string (required, 1..100 chars)
+//   - isAvailable: bool (required)
+//   - image, imageUrl: string (optional, <= 2048 chars)
+//   - nutrition: map (optional, <= 10 keys)
+//   - availableDays: list (optional, <= 7 items)
+//   - createdAt, createdBy: immutable on update
+//
+// Collection: categories
+// Document ID: {catId}
+// Fields:
+//   - id: string (required, immutable, == catId, 1..128 chars)
+//   - name: string (required, 1..100 chars)
+//   - description: string (optional, <= 500 chars)
+//   - image: string (optional, <= 2048 chars)
+//   - displayOrder: number (optional, 0..10000)
+//   - isActive: bool (optional)
+//   - createdAt: number (optional, immutable)
+//   - updatedAt: number (optional)
+//
+// Collection: orders
+// Document ID: {orderId}
+// Fields:
+//   - id: string (required, immutable, == orderId, 1..128 chars)
+//   - userId: string (required, immutable, 1..128 chars)
+//   - userName: string (required, 1..100 chars)
+//   - items: list (required, 1..50 items)
+//   - totalAmount: number (required, 0..1000000, student cannot modify after create)
+//   - status: string (required, enum of OrderStatus, student cannot modify after create)
+//   - paymentStatus: string (optional, enum: PENDING, UNPAID, PAID, FAILED, REFUNDED, student cannot modify)
+//   - createdAt: number (required, immutable, > 0)
+//   - estimatedFinishTime: number (required, >= 0)
+//
+// Collection: ingredients
+// Document ID: {ingredientId}
+// Fields:
+//   - id: string (required, immutable, == ingredientId, 1..128 chars)
+//   - name: string (required, 1..150 chars)
+//   - unit: string (required, 1..30 chars)
+//   - currentStock: number (required, >= 0)
+//   - minThreshold: number (required, >= 0)
+//   - unitCost: number (required, >= 0)
+//
+// Collection: stock_movements
+// Document ID: {movementId}
+// Fields:
+//   - id: string (required, immutable, == movementId, 1..128 chars)
+//   - quantity: number (required)
+//   - previousStock: number (required, >= 0)
+//   - newStock: number (required, >= 0)
+//   - user: string (required, 1..100 chars)
+//   - timestamp: number (required, immutable, > 0)
+//
+// Collection: audit_logs
+// Document ID: {logId}
+// Fields:
+//   - id: string (required, == logId, 1..128 chars)
+//   - userId, userName, userRole, action, entity, entityId: string (required)
+//   - details: string (optional, <= 2000 chars)
+//   - timestamp: number (required, > 0)
+//   - Immutable: no client update or delete allowed.
+//
+// Collection: metadata
+// Document ID: {docId}
+// Fields:
+//   - currentId: number (optional, >= 0)
+//   - updatedAt: number (optional)
+//   - version: number (optional)
+//
+// Collection: settings
+// Document ID: {docId}
+// Fields:
+//   - status: string (optional, enum: Online, Busy, Offline)
+//   - maintenanceMode: bool (optional)
+//   - openingHour, closingHour: number (optional, 0..24)
+//   - updatedAt: number (optional)
+//   - updatedBy: string (optional, <= 128 chars)
+//
+// Collection: notifications
+// Document ID: {notifId}
+// Fields:
+//   - id: string (required, immutable, == notifId, 1..128 chars)
+//   - userId: string (optional, immutable, 1..128 chars)
+//   - uid: string (optional, immutable, 1..128 chars)
+//   - title: string (required, 1..200 chars)
+//   - message: string (required, 1..1000 chars)
+//   - category: string (required, enum: Orders, Menu, Offers, System, Stock)
+//   - timestamp: number (required, immutable, > 0)
+//   - read: bool (required, owner can only set to true)
+//   - link: string (optional, <= 500 chars)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Helper functions
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
-    // Users collection (Online sync for all roles)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.role in ['ADMIN', 'SUPER_ADMIN'] ||
+        request.auth.token.admin == true ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ADMIN', 'SUPER_ADMIN'])
+      );
+    }
+
+    function isStaffOrAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.role in ['ADMIN', 'SUPER_ADMIN', 'STAFF', 'KITCHEN', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'VENDOR_ADMIN'] ||
+        request.auth.token.admin == true ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['ADMIN', 'SUPER_ADMIN', 'STAFF', 'KITCHEN', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'VENDOR_ADMIN'])
+      );
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == null ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNumber(field, minVal, maxVal) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == null ||
+        (request.resource.data[field] is number &&
+         request.resource.data[field] >= minVal &&
+         request.resource.data[field] <= maxVal);
+    }
+
+    function isValidOptionalBool(field) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == null ||
+        request.resource.data[field] is bool;
+    }
+
+    function isValidOptionalStringList(field, maxItems, maxItemLen) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == null ||
+        (request.resource.data[field] is list &&
+         request.resource.data[field].size() <= maxItems &&
+         (request.resource.data[field].size() == 0 ||
+          (request.resource.data[field][0] is string &&
+           request.resource.data[field][0].size() <= maxItemLen)));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasOnlyAllowedFields([
+          'id', 'uid', 'name', 'username', 'email', 'phoneNumber', 'role', 'avatar',
+          'rewardPoints', 'walletBalance', 'favorites', 'dob', 'gender',
+          'employeeId', 'studentId', 'rollNumber', 'department', 'designation',
+          'joiningDate', 'address', 'emergencyContact', 'yearClass', 'kitchenId',
+          'kitchenBranch', 'passwordHash', 'accessLevel', 'status', 'permissions',
+          'createdBy', 'createdByName', 'createdAt', 'updatedBy', 'updatedByName',
+          'updatedAt', 'lastLoginAt'
+        ]) &&
+        hasRequiredFields(['id', 'name', 'email', 'role']) &&
+        data.id is string && data.id == userId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidEmail(data.email) &&
+        data.role in [
+          'STUDENT', 'FACULTY', 'CUSTOMER', 'STAFF', 'KITCHEN', 'ADMIN',
+          'SUPER_ADMIN', 'CANTEEN_MANAGER', 'VENDOR_ADMIN', 'KITCHEN_STAFF', 'COUNTER_STAFF'
+        ] &&
+        isValidOptionalString('uid', 1, 128) &&
+        isValidOptionalString('username', 1, 60) &&
+        isValidOptionalString('phoneNumber', 1, 30) &&
+        isValidOptionalString('avatar', 0, 2048) &&
+        isValidOptionalNumber('rewardPoints', 0, 1000000) &&
+        isValidOptionalNumber('walletBalance', 0, 1000000) &&
+        isValidOptionalStringList('favorites', 200, 128) &&
+        isValidOptionalString('dob', 0, 30) &&
+        isValidOptionalString('gender', 0, 30) &&
+        isValidOptionalString('employeeId', 0, 64) &&
+        isValidOptionalString('studentId', 0, 64) &&
+        isValidOptionalString('rollNumber', 0, 64) &&
+        isValidOptionalString('department', 0, 100) &&
+        isValidOptionalString('designation', 0, 100) &&
+        isValidOptionalString('joiningDate', 0, 40) &&
+        isValidOptionalString('address', 0, 300) &&
+        isValidOptionalString('emergencyContact', 0, 60) &&
+        isValidOptionalString('yearClass', 0, 60) &&
+        isValidOptionalString('kitchenId', 0, 64) &&
+        isValidOptionalString('kitchenBranch', 0, 100) &&
+        isValidOptionalString('passwordHash', 0, 256) &&
+        isValidOptionalString('accessLevel', 0, 50) &&
+        (!('status' in data) || data.status == null || data.status in ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'PENDING']) &&
+        (!('permissions' in data) || data.permissions == null || (data.permissions is map && data.permissions.size() <= 30)) &&
+        isValidOptionalString('createdBy', 0, 128) &&
+        isValidOptionalString('createdByName', 0, 100) &&
+        isValidOptionalString('updatedBy', 0, 128) &&
+        isValidOptionalString('updatedByName', 0, 100) &&
+        isValidOptionalNumber('createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999) &&
+        isValidOptionalNumber('lastLoginAt', 0, 9999999999999);
+    }
+
+    function isValidMenuItem(data, itemId) {
+      return hasOnlyAllowedFields([
+          'id', 'itemCode', 'name', 'description', 'shortDescription', 'price',
+          'costPrice', 'sellingPrice', 'originalPrice', 'discount', 'tax', 'finalPrice',
+          'category', 'subcategory', 'subcategoryId', 'mealTime', 'foodType', 'timeSlot',
+          'image', 'imageUrl', 'additionalImages', 'estimatedTime', 'preparationTime',
+          'stockQuantity', 'reservedQuantity', 'availableQuantity', 'minimumStockLevel',
+          'lowStockThreshold', 'unit', 'isAvailable', 'isActive', 'availableFrom',
+          'availableUntil', 'isVegetarian', 'isNonVegetarian', 'containsEgg', 'dietaryType',
+          'spicyLevel', 'ingredients', 'allergens', 'servingSize', 'portionInfo',
+          'calories', 'nutrition', 'instructions', 'kitchenStation', 'priority',
+          'isPopular', 'isRecommended', 'isFeatured', 'isTodaysSpecial', 'displayOrder',
+          'startHour', 'endHour', 'availableDays', 'stock', 'vendorId',
+          'createdBy', 'createdByName', 'createdAt', 'updatedBy', 'updatedByName', 'updatedAt'
+        ]) &&
+        hasRequiredFields(['id', 'name', 'price', 'category', 'isAvailable']) &&
+        data.id is string && data.id == itemId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.price is number && data.price >= 0 && data.price <= 100000 &&
+        data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+        data.isAvailable is bool &&
+        isValidOptionalString('itemCode', 0, 64) &&
+        isValidOptionalString('description', 0, 1000) &&
+        isValidOptionalString('shortDescription', 0, 300) &&
+        isValidOptionalNumber('costPrice', 0, 100000) &&
+        isValidOptionalNumber('sellingPrice', 0, 100000) &&
+        isValidOptionalNumber('originalPrice', 0, 100000) &&
+        isValidOptionalNumber('discount', 0, 100000) &&
+        isValidOptionalNumber('tax', 0, 100000) &&
+        isValidOptionalNumber('finalPrice', 0, 100000) &&
+        isValidOptionalString('subcategory', 0, 100) &&
+        isValidOptionalString('subcategoryId', 0, 128) &&
+        isValidOptionalString('mealTime', 0, 50) &&
+        isValidOptionalString('foodType', 0, 50) &&
+        isValidOptionalString('timeSlot', 0, 50) &&
+        isValidOptionalString('image', 0, 2048) &&
+        isValidOptionalString('imageUrl', 0, 2048) &&
+        isValidOptionalStringList('additionalImages', 10, 2048) &&
+        isValidOptionalNumber('estimatedTime', 0, 1440) &&
+        isValidOptionalNumber('preparationTime', 0, 1440) &&
+        isValidOptionalNumber('stockQuantity', 0, 1000000) &&
+        isValidOptionalNumber('reservedQuantity', 0, 1000000) &&
+        isValidOptionalNumber('availableQuantity', 0, 1000000) &&
+        isValidOptionalNumber('minimumStockLevel', 0, 1000000) &&
+        isValidOptionalNumber('lowStockThreshold', 0, 1000000) &&
+        isValidOptionalString('unit', 0, 30) &&
+        isValidOptionalBool('isActive') &&
+        isValidOptionalString('availableFrom', 0, 40) &&
+        isValidOptionalString('availableUntil', 0, 40) &&
+        isValidOptionalBool('isVegetarian') &&
+        isValidOptionalBool('isNonVegetarian') &&
+        isValidOptionalBool('containsEgg') &&
+        isValidOptionalString('dietaryType', 0, 50) &&
+        isValidOptionalNumber('spicyLevel', 0, 10) &&
+        (!('ingredients' in data) || data.ingredients == null ||
+          (data.ingredients is string && data.ingredients.size() <= 1000) ||
+          (data.ingredients is list && data.ingredients.size() <= 100)) &&
+        (!('allergens' in data) || data.allergens == null ||
+          (data.allergens is string && data.allergens.size() <= 500) ||
+          (data.allergens is list && data.allergens.size() <= 50)) &&
+        isValidOptionalString('servingSize', 0, 100) &&
+        isValidOptionalString('portionInfo', 0, 200) &&
+        isValidOptionalNumber('calories', 0, 20000) &&
+        (!('nutrition' in data) || data.nutrition == null || (data.nutrition is map && data.nutrition.size() <= 10)) &&
+        isValidOptionalString('instructions', 0, 1000) &&
+        isValidOptionalString('kitchenStation', 0, 100) &&
+        isValidOptionalString('priority', 0, 30) &&
+        isValidOptionalBool('isPopular') &&
+        isValidOptionalBool('isRecommended') &&
+        isValidOptionalBool('isFeatured') &&
+        isValidOptionalBool('isTodaysSpecial') &&
+        isValidOptionalNumber('displayOrder', 0, 100000) &&
+        isValidOptionalNumber('startHour', 0, 24) &&
+        isValidOptionalNumber('endHour', 0, 24) &&
+        (!('availableDays' in data) || data.availableDays == null || (data.availableDays is list && data.availableDays.size() <= 7)) &&
+        isValidOptionalNumber('stock', 0, 1000000) &&
+        isValidOptionalString('vendorId', 0, 128) &&
+        isValidOptionalString('createdBy', 0, 128) &&
+        isValidOptionalString('createdByName', 0, 100) &&
+        isValidOptionalString('updatedBy', 0, 128) &&
+        isValidOptionalString('updatedByName', 0, 100);
+    }
+
+    function isValidCategory(data, catId) {
+      return hasOnlyAllowedFields([
+          'id', 'name', 'description', 'image', 'displayOrder', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        hasRequiredFields(['id', 'name']) &&
+        data.id is string && data.id == catId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidOptionalString('description', 0, 500) &&
+        isValidOptionalString('image', 0, 2048) &&
+        isValidOptionalNumber('displayOrder', 0, 10000) &&
+        isValidOptionalBool('isActive') &&
+        isValidOptionalNumber('createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999);
+    }
+
+    function isValidOrder(data, orderId) {
+      return hasOnlyAllowedFields([
+          'id', 'userId', 'userName', 'userEmail', 'userPhone', 'vendorId',
+          'items', 'totalAmount', 'discountApplied', 'pointsRedeemed', 'couponCode',
+          'status', 'paymentStatus', 'createdAt', 'checkInTime', 'estimatedFinishTime',
+          'pickupTimeSlot', 'pickupLocation', 'paymentMethod', 'cancellationReason',
+          'refundStatus', 'qrCodeUrl', 'qrToken', 'receiptUrl', 'notes',
+          'updatedAt', 'updatedBy', 'collectedAt'
+        ]) &&
+        hasRequiredFields(['id', 'userId', 'userName', 'items', 'totalAmount', 'status', 'createdAt', 'estimatedFinishTime']) &&
+        data.id is string && data.id == orderId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 50 &&
+        data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 1000000 &&
+        data.status in [
+          'Cart', 'Pending Payment', 'Paid', 'Booked', 'Accepted', 'Preparing',
+          'Ready', 'Collected', 'Payment Failed', 'Cancelled', 'Expired',
+          'Refund Pending', 'Refunded'
+        ] &&
+        data.createdAt is number && data.createdAt > 0 &&
+        data.estimatedFinishTime is number && data.estimatedFinishTime >= 0 &&
+        isValidOptionalString('userEmail', 0, 254) &&
+        isValidOptionalString('userPhone', 0, 30) &&
+        isValidOptionalString('vendorId', 0, 128) &&
+        isValidOptionalNumber('discountApplied', 0, 1000000) &&
+        isValidOptionalNumber('pointsRedeemed', 0, 1000000) &&
+        isValidOptionalString('couponCode', 0, 50) &&
+        (!('paymentStatus' in data) || data.paymentStatus == null || data.paymentStatus in ['PENDING', 'UNPAID', 'PAID', 'FAILED', 'REFUNDED']) &&
+        isValidOptionalNumber('checkInTime', 0, 9999999999999) &&
+        isValidOptionalString('pickupTimeSlot', 0, 60) &&
+        isValidOptionalString('pickupLocation', 0, 150) &&
+        (!('paymentMethod' in data) || data.paymentMethod == null || data.paymentMethod in ['GPAY', 'PAYTM', 'PHONEPE', 'AMAZONPAY', 'CARD', 'NB', 'CASH', 'WALLET']) &&
+        isValidOptionalString('cancellationReason', 0, 500) &&
+        (!('refundStatus' in data) || data.refundStatus == null || data.refundStatus in ['NONE', 'PENDING', 'PROCESSED']) &&
+        isValidOptionalString('qrCodeUrl', 0, 2048) &&
+        isValidOptionalString('qrToken', 0, 512) &&
+        isValidOptionalString('receiptUrl', 0, 2048) &&
+        isValidOptionalString('notes', 0, 500) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999) &&
+        isValidOptionalString('updatedBy', 0, 128) &&
+        isValidOptionalNumber('collectedAt', 0, 9999999999999);
+    }
+
+    function isValidIngredient(data, ingredientId) {
+      return hasOnlyAllowedFields([
+          'id', 'name', 'unit', 'currentStock', 'minThreshold', 'unitCost',
+          'category', 'description', 'code', 'supplier', 'supplierContact',
+          'storageLocation', 'batchNumber', 'expiryDate', 'purchaseDate',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        hasRequiredFields(['id', 'name', 'unit', 'currentStock', 'minThreshold', 'unitCost']) &&
+        data.id is string && data.id == ingredientId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+        data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 30 &&
+        data.currentStock is number && data.currentStock >= 0 && data.currentStock <= 10000000 &&
+        data.minThreshold is number && data.minThreshold >= 0 && data.minThreshold <= 10000000 &&
+        data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 1000000 &&
+        isValidOptionalString('category', 0, 100) &&
+        isValidOptionalString('description', 0, 500) &&
+        isValidOptionalString('code', 0, 64) &&
+        isValidOptionalString('supplier', 0, 150) &&
+        isValidOptionalString('supplierContact', 0, 100) &&
+        isValidOptionalString('storageLocation', 0, 100) &&
+        isValidOptionalString('batchNumber', 0, 64) &&
+        isValidOptionalString('expiryDate', 0, 40) &&
+        isValidOptionalString('purchaseDate', 0, 40) &&
+        isValidOptionalNumber('createdAt', 0, 9999999999999) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999) &&
+        isValidOptionalString('createdBy', 0, 128) &&
+        isValidOptionalString('updatedBy', 0, 128);
+    }
+
+    function isValidStockMovement(data, movementId) {
+      return hasOnlyAllowedFields([
+          'id', 'ingredientId', 'ingredientName', 'itemId', 'itemName',
+          'movementType', 'type', 'quantity', 'previousStock', 'newStock',
+          'reason', 'reference', 'notes', 'user', 'userId', 'timestamp'
+        ]) &&
+        hasRequiredFields(['id', 'quantity', 'previousStock', 'newStock', 'user', 'timestamp']) &&
+        data.id is string && data.id == movementId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.quantity is number && data.quantity >= -10000000 && data.quantity <= 10000000 &&
+        data.previousStock is number && data.previousStock >= 0 && data.previousStock <= 10000000 &&
+        data.newStock is number && data.newStock >= 0 && data.newStock <= 10000000 &&
+        data.user is string && data.user.size() >= 1 && data.user.size() <= 100 &&
+        data.timestamp is number && data.timestamp > 0 &&
+        isValidOptionalString('ingredientId', 0, 128) &&
+        isValidOptionalString('ingredientName', 0, 150) &&
+        isValidOptionalString('itemId', 0, 128) &&
+        isValidOptionalString('itemName', 0, 150) &&
+        isValidOptionalString('movementType', 0, 40) &&
+        isValidOptionalString('type', 0, 40) &&
+        isValidOptionalString('reason', 0, 300) &&
+        isValidOptionalString('reference', 0, 128) &&
+        isValidOptionalString('notes', 0, 500) &&
+        isValidOptionalString('userId', 0, 128);
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields([
+          'id', 'userId', 'userName', 'userRole', 'action', 'entity', 'entityId', 'details', 'timestamp'
+        ]) &&
+        hasRequiredFields(['id', 'userId', 'userName', 'userRole', 'action', 'entity', 'entityId', 'timestamp']) &&
+        data.id is string && data.id == logId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.userRole is string && data.userRole.size() >= 1 && data.userRole.size() <= 50 &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 100 &&
+        data.entity is string && data.entity.size() >= 1 && data.entity.size() <= 100 &&
+        data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128 &&
+        data.timestamp is number && data.timestamp > 0 &&
+        isValidOptionalString('details', 0, 2000);
+    }
+
+    function isValidMetadata(data) {
+      return hasOnlyAllowedFields(['currentId', 'updatedAt', 'version']) &&
+        isValidOptionalNumber('currentId', 0, 9999999999) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999) &&
+        isValidOptionalNumber('version', 0, 9999999999);
+    }
+
+    function isValidSettings(data) {
+      return hasOnlyAllowedFields(['status', 'maintenanceMode', 'openingHour', 'closingHour', 'updatedAt', 'updatedBy']) &&
+        (!('status' in data) || data.status in ['Online', 'Busy', 'Offline']) &&
+        isValidOptionalBool('maintenanceMode') &&
+        isValidOptionalNumber('openingHour', 0, 24) &&
+        isValidOptionalNumber('closingHour', 0, 24) &&
+        isValidOptionalNumber('updatedAt', 0, 9999999999999) &&
+        isValidOptionalString('updatedBy', 0, 128);
+    }
+
+    function isValidNotification(data, notifId) {
+      return hasOnlyAllowedFields([
+          'id', 'userId', 'uid', 'title', 'message', 'category', 'timestamp', 'read', 'link'
+        ]) &&
+        hasRequiredFields(['id', 'title', 'message', 'category', 'timestamp', 'read']) &&
+        data.id is string && data.id == notifId && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.message is string && data.message.size() >= 1 && data.message.size() <= 1000 &&
+        data.category in ['Orders', 'Menu', 'Offers', 'System', 'Stock'] &&
+        data.timestamp is number && data.timestamp > 0 &&
+        data.read is bool &&
+        isValidOptionalString('userId', 1, 128) &&
+        isValidOptionalString('uid', 1, 128) &&
+        isValidOptionalString('link', 0, 500);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Users collection: self-read or admin-read; prevent privilege & balance self-escalation
     match /users/{userId} {
-      allow read, write: if true;
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isAuthenticated() &&
+        isValidUser(request.resource.data, userId) &&
+        uidUnchanged() &&
+        (
+          (isOwner(userId) &&
+           request.resource.data.role in ['STUDENT', 'FACULTY', 'CUSTOMER'] &&
+           (!('status' in request.resource.data) || request.resource.data.status == 'ACTIVE') &&
+           !('permissions' in request.resource.data) &&
+           (!('walletBalance' in request.resource.data) || request.resource.data.walletBalance == 0) &&
+           (!('rewardPoints' in request.resource.data) || request.resource.data.rewardPoints == 0)) ||
+          isAdmin()
+        );
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data, userId) &&
+        uidNotModified() &&
+        (
+          (isOwner(userId) &&
+           areImmutableFieldsUnchanged([
+             'id', 'uid', 'role', 'status', 'permissions',
+             'walletBalance', 'rewardPoints', 'accessLevel',
+             'createdAt', 'createdBy'
+           ])) ||
+          (isAdmin() && areImmutableFieldsUnchanged(['id', 'createdAt', 'createdBy']))
+        );
+      allow delete: if isAdmin();
     }
 
-    // Menu Items
+    // Menu items: authenticated read; staff/admin write
     match /menu/{itemId} {
-      allow read, write: if true;
+      allow read: if isAuthenticated();
+      allow create: if isStaffOrAdmin() && isValidMenuItem(request.resource.data, itemId);
+      allow update: if isStaffOrAdmin() &&
+        isValidMenuItem(request.resource.data, itemId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt', 'createdBy']);
+      allow delete: if isStaffOrAdmin();
     }
 
-    // Orders collection
+    // Categories: authenticated read; staff/admin write
+    match /categories/{catId} {
+      allow read: if isAuthenticated();
+      allow create: if isStaffOrAdmin() && isValidCategory(request.resource.data, catId);
+      allow update: if isStaffOrAdmin() &&
+        isValidCategory(request.resource.data, catId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt']);
+      allow delete: if isStaffOrAdmin();
+    }
+
+    // Orders: owner or staff/admin read; students cannot modify protected order/payment/kitchen fields
     match /orders/{orderId} {
-      allow read, create, update, delete: if true;
+      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isStaffOrAdmin());
+      allow create: if isAuthenticated() &&
+        isValidOrder(request.resource.data, orderId) &&
+        (
+          (request.resource.data.userId == request.auth.uid &&
+           request.resource.data.status in ['Cart', 'Pending Payment', 'Booked'] &&
+           (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['PENDING', 'UNPAID'])) ||
+          isStaffOrAdmin()
+        );
+      allow update: if isAuthenticated() &&
+        isValidOrder(request.resource.data, orderId) &&
+        areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']) &&
+        (
+          isStaffOrAdmin() ||
+          (resource.data.userId == request.auth.uid &&
+           areImmutableFieldsUnchanged([
+             'status', 'totalAmount', 'userId', 'paymentStatus',
+             'discountApplied', 'pointsRedeemed', 'refundStatus', 'items'
+           ]))
+        );
+      allow delete: if isAdmin();
     }
 
-    // Ingredients Inventory
+    // Ingredients inventory: staff/admin read; admin/backend write
     match /ingredients/{ingredientId} {
-      allow read, write: if true;
+      allow read: if isStaffOrAdmin();
+      allow create: if isAdmin() && isValidIngredient(request.resource.data, ingredientId);
+      allow update: if isAdmin() &&
+        isValidIngredient(request.resource.data, ingredientId) &&
+        areImmutableFieldsUnchanged(['id', 'createdAt', 'createdBy']);
+      allow delete: if isAdmin();
     }
 
-    // Stock Movements & Inventory Logs
+    // Stock movements: staff/admin read; admin/backend write
     match /stock_movements/{movementId} {
-      allow read, write: if true;
+      allow read: if isStaffOrAdmin();
+      allow create: if isAdmin() && isValidStockMovement(request.resource.data, movementId);
+      allow update: if isAdmin() &&
+        isValidStockMovement(request.resource.data, movementId) &&
+        areImmutableFieldsUnchanged(['id', 'timestamp']);
+      allow delete: if isAdmin();
     }
 
-    // System & App Notifications
-    match /notifications/{notifId} {
-      allow read, write: if true;
+    // Audit logs: staff/admin read; admin/backend create; strictly immutable (no update/delete)
+    match /audit_logs/{logId} {
+      allow read: if isStaffOrAdmin();
+      allow create: if isAdmin() && isValidAuditLog(request.resource.data, logId);
+      allow update, delete: if false;
     }
 
-    // Metadata & Settings
+    // Metadata: staff/admin read; admin/backend write
     match /metadata/{docId} {
-      allow read, write: if true;
+      allow read: if isStaffOrAdmin();
+      allow create, update: if isAdmin() && isValidMetadata(request.resource.data);
+      allow delete: if isAdmin();
     }
 
+    // Settings: staff/admin read; admin/backend write
     match /settings/{docId} {
-      allow read, write: if true;
+      allow read: if isStaffOrAdmin();
+      allow create, update: if isAdmin() && isValidSettings(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Notifications: owner read & mark-read only; staff/admin create
+    match /notifications/{notifId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || resource.data.uid == request.auth.uid);
+      allow create: if isStaffOrAdmin() && isValidNotification(request.resource.data, notifId);
+      allow update: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || resource.data.uid == request.auth.uid) &&
+        isValidNotification(request.resource.data, notifId) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+        request.resource.data.read == true;
+      allow delete: if isAdmin();
+    }
+
+    // Default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

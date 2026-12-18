@@ -1,15 +1,45 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { User, UserRole, FoodItem, Order, OrderStatus } from '@/types';
-import { api } from '@/services/api/apiClient';
+import { serverApi, ServerOrder } from '@/services/api/serverApi';
 import AuthScreen from '@/components/auth/AuthScreen';
 import { StudentPortal } from '@/components/student/StudentPortal';
 import { FacultyPortal } from '@/components/faculty/FacultyPortal';
 import StaffPortal from '@/components/staff/StaffPortal';
 import ChatWidget from '@/components/ai/ChatWidget';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
-import { auth, signOut } from '@/services/firebase/client';
-import { onAuthStateChanged } from 'firebase/auth';
 import { NavTab } from '@/components/layout/Sidebar';
+import { Loader2 } from 'lucide-react';
+
+function mapServerOrderToOrder(o: ServerOrder): Order {
+  return {
+    id: o.id,
+    shortCode: o.shortCode,
+    userId: o.userId,
+    userName: o.userName,
+    userEmail: o.userEmail,
+    items: o.items,
+    totalAmount: o.totalAmount,
+    status: o.status as OrderStatus,
+    createdAt: o.createdAt,
+    estimatedFinishTime: o.expiresAt || o.createdAt + 15 * 60 * 1000,
+    pickupTimeSlot: o.pickupTimeSlot || undefined,
+    pickupLocation: o.pickupLocation,
+    paymentMethod: (o.paymentMethod as any) || 'NOT_INTEGRATED',
+    paymentStatus: (o.paymentStatus as any) || 'NOT_INTEGRATED',
+    cancellationReason: o.cancellationReason || undefined,
+    version: o.version,
+    arrivedAt: o.arrivedAt,
+    preparingAt: o.preparingAt,
+    readyAt: o.readyAt,
+    collectedAt: o.collectedAt,
+    cancelledAt: o.cancelledAt,
+    expiredAt: o.expiredAt,
+    expiresAt: o.expiresAt,
+    arrivalToken: o.arrivalToken,
+    collectionToken: o.collectionToken,
+    events: o.events,
+  };
+}
 
 const App: React.FC = () => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -17,21 +47,15 @@ const App: React.FC = () => {
   const [cart, setCart] = useState<{ food: FoodItem; quantity: number }[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [isAuthReady, setIsAuthReady] = useState(false);
 
-  // Client-side router path state
   const [currentPath, setCurrentPath] = useState<string>(window.location.pathname);
 
-  // Listen to browser URL navigation (popstate)
   useEffect(() => {
-    const handlePopState = () => {
-      setCurrentPath(window.location.pathname);
-    };
+    const handlePopState = () => setCurrentPath(window.location.pathname);
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Helper to push history state & update route state
   const navigateTo = (path: string) => {
     if (window.location.pathname !== path) {
       window.history.pushState({}, '', path);
@@ -39,106 +63,78 @@ const App: React.FC = () => {
     setCurrentPath(path);
   };
 
-  // Restore user session on mount
-  useEffect(() => {
-    try {
-      const savedUserStr = localStorage.getItem('cravecanteen_user');
-      if (savedUserStr) {
-        const parsed = JSON.parse(savedUserStr);
-        if (parsed && parsed.id) {
-          setCurrentUser(parsed);
-        }
-      }
-    } catch (e) {
-      console.warn("Local user restoration notice:", e);
-    }
+  const refreshData = useCallback(async (userOverride?: User | null) => {
+    const user = userOverride !== undefined ? userOverride : currentUser;
+    if (!user?.id) return;
+    const isStaff = [
+      UserRole.STAFF,
+      UserRole.KITCHEN_STAFF,
+      UserRole.COUNTER_STAFF,
+      UserRole.CANTEEN_MANAGER,
+      UserRole.VENDOR_ADMIN,
+      UserRole.ADMIN,
+      UserRole.SUPER_ADMIN,
+    ].includes(user.role);
 
-    const unsubscribe = onAuthStateChanged(
-      auth, 
-      async (firebaseUser) => {
-        if (firebaseUser) {
-          try {
-            const user = await api.getUser(firebaseUser.uid);
-            if (user) {
-              setCurrentUser(user);
-              localStorage.setItem('cravecanteen_user', JSON.stringify(user));
-            }
-          } catch (error) {
-            console.warn("Firebase getUser notice:", error);
-          }
-        }
-        setIsAuthReady(true);
-        setIsLoading(false);
-      },
-      (error) => {
-        console.warn("Firebase onAuthStateChanged notice:", error?.message || error);
-        setIsAuthReady(true);
-        setIsLoading(false);
+    try {
+      const [menu, serverOrders] = await Promise.all([
+        serverApi.getMenu(isStaff),
+        serverApi.listOrders(),
+      ]);
+      setMenuItems(menu);
+      setOrders(serverOrders.map(mapServerOrderToOrder));
+    } catch (err) {
+      console.error('Failed to refresh data from server:', err);
+    }
+  }, [currentUser]);
+
+  // Restore authenticated session exclusively from HTTP-only cookie via /api/auth/me
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        localStorage.removeItem('cravecanteen_user');
+      } catch {
+        // ignore
       }
-    );
-    return () => unsubscribe();
+      const sessionData = await serverApi.me();
+      if (!mounted) return;
+      if (sessionData?.user) {
+        setCurrentUser(sessionData.user);
+        await refreshData(sessionData.user);
+      }
+      setIsLoading(false);
+    })();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  // Subscribe to Menu and Orders when authenticated
+  // Periodic live sync from server (authoritative stock & order state)
   useEffect(() => {
-    if (!currentUser?.id || !isAuthReady) return;
+    if (!currentUser?.id) return;
+    const interval = setInterval(() => {
+      refreshData();
+    }, 8000);
+    return () => clearInterval(interval);
+  }, [currentUser?.id, refreshData]);
 
-    const unsubscribeMenu = api.subscribeToMenu((menu) => {
-      setMenuItems(menu);
-    });
-
-    const unsubscribeOrders = api.subscribeToOrders(currentUser.id, currentUser.role, (history) => {
-      setOrders(history);
-    });
-
-    return () => {
-      unsubscribeMenu();
-      unsubscribeOrders();
-    };
-  }, [currentUser?.id, currentUser?.role, isAuthReady]);
-
-  // Subscribe to real-time User record updates
-  useEffect(() => {
-    if (!currentUser?.id || !isAuthReady) return;
-
-    const unsubscribeUser = api.subscribeToUser(currentUser.id, (user) => {
-      if (user) {
-        setCurrentUser(prev => {
-          if (!prev) return user;
-          if (prev.id === user.id && prev.updatedAt === user.updatedAt && prev.rewardPoints === user.rewardPoints && prev.walletBalance === user.walletBalance && prev.role === user.role && prev.status === user.status) {
-            return prev;
-          }
-          return user;
-        });
-        try {
-          localStorage.setItem('cravecanteen_user', JSON.stringify(user));
-        } catch (e) {
-          // ignore
-        }
-      }
-    });
-
-    return () => unsubscribeUser();
-  }, [currentUser?.id, isAuthReady]);
-
-  // Handle Login
-  const handleLogin = (user: User) => {
+  const handleLogin = async (user: User) => {
     setCurrentUser(user);
-    try {
-      localStorage.setItem('cravecanteen_user', JSON.stringify(user));
-    } catch (e) {
-      console.warn("Local user save error:", e);
-    }
+    await refreshData(user);
 
-    // Role-based routing redirect
     if (user.role === UserRole.FACULTY) {
       navigateTo('/faculty');
     } else if (
-      user.role === UserRole.STAFF || 
-      user.role === UserRole.KITCHEN_STAFF || 
-      user.role === UserRole.CANTEEN_MANAGER || 
-      user.role === UserRole.VENDOR_ADMIN || 
-      user.role === UserRole.ADMIN
+      [
+        UserRole.STAFF,
+        UserRole.KITCHEN_STAFF,
+        UserRole.COUNTER_STAFF,
+        UserRole.CANTEEN_MANAGER,
+        UserRole.VENDOR_ADMIN,
+        UserRole.ADMIN,
+        UserRole.SUPER_ADMIN,
+      ].includes(user.role)
     ) {
       navigateTo('/kitchen');
     } else {
@@ -146,20 +142,14 @@ const App: React.FC = () => {
     }
   };
 
-  // Handle Logout
   const handleLogout = async () => {
+    await serverApi.logout();
     setCurrentUser(null);
     setCart([]);
-    try {
-      localStorage.removeItem('cravecanteen_user');
-      await signOut(auth);
-    } catch (e) {
-      console.warn("Signout error:", e);
-    }
+    setOrders([]);
     navigateTo('/login');
   };
 
-  // Cart operations
   const handleAddToCart = (food: FoodItem, quantity: number = 1) => {
     const stockQty = food.stockQuantity ?? food.stock ?? 0;
     const reservedQty = food.reservedQuantity || 0;
@@ -170,18 +160,16 @@ const App: React.FC = () => {
       return;
     }
 
-    setCart(prev => {
-      const existing = prev.find(item => item.food.id === food.id);
+    setCart((prev) => {
+      const existing = prev.find((item) => item.food.id === food.id);
       const currentQty = existing ? existing.quantity : 0;
       if (currentQty + quantity > availQty) {
-        alert(`Only ${availQty} ${food.unit || 'units'} of "${food.name}" available in stock.`);
+        alert(`Only ${availQty} ${food.unit || 'portions'} of "${food.name}" available in stock.`);
         return prev;
       }
       if (existing) {
-        return prev.map(item => 
-          item.food.id === food.id 
-            ? { ...item, quantity: item.quantity + quantity }
-            : item
+        return prev.map((item) =>
+          item.food.id === food.id ? { ...item, quantity: item.quantity + quantity } : item
         );
       }
       return [...prev, { food, quantity }];
@@ -189,43 +177,42 @@ const App: React.FC = () => {
   };
 
   const handleUpdateCartQuantity = (foodId: string, delta: number) => {
-    setCart(prev => {
-      return prev.map(item => {
-        if (item.food.id === foodId) {
-          const stockQty = item.food.stockQuantity ?? item.food.stock ?? 0;
-          const reservedQty = item.food.reservedQuantity || 0;
-          const availQty = item.food.availableQuantity !== undefined ? item.food.availableQuantity : Math.max(0, stockQty - reservedQty);
-          const newQty = item.quantity + delta;
-
-          if (delta > 0 && newQty > availQty) {
-            alert(`Only ${availQty} units of "${item.food.name}" available in stock.`);
-            return item;
+    setCart((prev) =>
+      prev
+        .map((item) => {
+          if (item.food.id === foodId) {
+            const stockQty = item.food.stockQuantity ?? item.food.stock ?? 0;
+            const reservedQty = item.food.reservedQuantity || 0;
+            const availQty = item.food.availableQuantity !== undefined ? item.food.availableQuantity : Math.max(0, stockQty - reservedQty);
+            const newQty = item.quantity + delta;
+            if (delta > 0 && newQty > availQty) {
+              alert(`Only ${availQty} portions of "${item.food.name}" available in stock.`);
+              return item;
+            }
+            return newQty > 0 ? { ...item, quantity: newQty } : null;
           }
-          return newQty > 0 ? { ...item, quantity: newQty } : null;
-        }
-        return item;
-      }).filter(Boolean) as { food: FoodItem; quantity: number }[];
-    });
+          return item;
+        })
+        .filter(Boolean) as { food: FoodItem; quantity: number }[]
+    );
   };
 
   const handleRemoveFromCart = (foodId: string) => {
-    setCart(prev => prev.filter(item => item.food.id !== foodId));
+    setCart((prev) => prev.filter((item) => item.food.id !== foodId));
   };
 
   const handleClearCart = () => {
     setCart([]);
   };
 
-  // Status updates for Kitchen staff
-  const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus, extra?: Partial<Order>) => {
-    await api.updateOrderStatus(orderId, status, extra);
+  const handleUpdateOrderStatus = async () => {
+    await refreshData();
   };
 
-  const handleUpdateMenu = async (newMenu: FoodItem[]) => {
-    await api.updateMenu(newMenu);
+  const handleUpdateMenu = async () => {
+    await refreshData();
   };
 
-  // Determine sub-tab from path
   const getSubTabFromPath = (path: string): NavTab => {
     if (path.includes('/menu')) return 'menu';
     if (path.includes('/cart')) return 'cart';
@@ -240,14 +227,23 @@ const App: React.FC = () => {
 
   const activeTab = getSubTabFromPath(currentPath);
 
-  // Tab navigation handler
   const handleNavigateTab = (tab: NavTab) => {
     const base = currentUser?.role === UserRole.FACULTY ? '/faculty' : '/student';
     const subPath = tab === 'home' ? '' : `/${tab}`;
     navigateTo(`${base}${subPath}`);
   };
 
-  // RBAC Routing & Security Boundaries
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#070b14] text-slate-700 dark:text-slate-200">
+        <div className="flex items-center gap-3 text-sm font-semibold">
+          <Loader2 className="w-5 h-5 animate-spin text-purple-600" />
+          Verifying session...
+        </div>
+      </div>
+    );
+  }
+
   if (!currentUser) {
     return (
       <ErrorBoundary>
@@ -256,17 +252,19 @@ const App: React.FC = () => {
     );
   }
 
-  const isKitchenUser = 
-    currentUser.role === UserRole.STAFF || 
-    currentUser.role === UserRole.KITCHEN_STAFF || 
-    currentUser.role === UserRole.CANTEEN_MANAGER || 
-    currentUser.role === UserRole.VENDOR_ADMIN || 
-    currentUser.role === UserRole.ADMIN;
+  const isKitchenUser = [
+    UserRole.STAFF,
+    UserRole.KITCHEN_STAFF,
+    UserRole.COUNTER_STAFF,
+    UserRole.CANTEEN_MANAGER,
+    UserRole.VENDOR_ADMIN,
+    UserRole.ADMIN,
+    UserRole.SUPER_ADMIN,
+  ].includes(currentUser.role);
 
   const isFacultyUser = currentUser.role === UserRole.FACULTY;
   const isStudentUser = currentUser.role === UserRole.STUDENT || currentUser.role === UserRole.CUSTOMER;
 
-  // RBAC Guard Checks
   if (isKitchenUser && (currentPath.startsWith('/student') || currentPath.startsWith('/faculty') || currentPath === '/' || currentPath === '/login')) {
     if (currentPath !== '/kitchen') navigateTo('/kitchen');
   } else if (isFacultyUser && (currentPath.startsWith('/student') || currentPath.startsWith('/kitchen') || currentPath === '/' || currentPath === '/login')) {
@@ -278,8 +276,6 @@ const App: React.FC = () => {
   return (
     <ErrorBoundary>
       <div className="relative min-h-screen bg-slate-50 dark:bg-[#070b14]">
-        
-        {/* KITCHEN ROLE VIEW */}
         {isKitchenUser && (
           <StaffPortal
             currentUser={currentUser}
@@ -295,7 +291,6 @@ const App: React.FC = () => {
           />
         )}
 
-        {/* FACULTY ROLE VIEW */}
         {isFacultyUser && (
           <FacultyPortal
             currentUser={currentUser}
@@ -310,10 +305,10 @@ const App: React.FC = () => {
             onUserUpdated={(u) => setCurrentUser(u)}
             activePathTab={activeTab}
             onNavigateTab={handleNavigateTab}
+            onRefreshData={() => refreshData()}
           />
         )}
 
-        {/* STUDENT ROLE VIEW */}
         {isStudentUser && (
           <StudentPortal
             currentUser={currentUser}
@@ -328,19 +323,18 @@ const App: React.FC = () => {
             onUserUpdated={(u) => setCurrentUser(u)}
             activePathTab={activeTab}
             onNavigateTab={handleNavigateTab}
+            onRefreshData={() => refreshData()}
           />
         )}
 
-        {/* AI Assistant Chat Widget (Not displayed in Kitchen Portal) */}
         {!isKitchenUser && (
-          <ChatWidget 
-            menu={menuItems} 
-            userName={currentUser?.name || 'Guest'} 
-            orders={orders} 
+          <ChatWidget
+            menu={menuItems}
+            userName={currentUser?.name || 'Guest'}
+            orders={orders}
             onAddToCart={handleAddToCart}
           />
         )}
-
       </div>
     </ErrorBoundary>
   );

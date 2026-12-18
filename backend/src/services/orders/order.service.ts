@@ -1,53 +1,864 @@
-import { PdfService } from '../pdf/pdf.service';
-import { NotificationService } from '../notifications/notification.service';
-import { db } from '../../config/firebase';
-import { doc, getDoc } from 'firebase/firestore';
+import { getDb, runTransaction } from '../../db/database';
+import { config } from '../../config/env';
+import {
+  canonicalPayloadHash,
+  generateRandomHex,
+  generateVerificationToken,
+  sha256,
+} from '../../utils/crypto';
+import { AuditService } from '../audit/audit.service';
+import { PaymentAdapter } from '../payment/payment.adapter';
+import { SafeUser } from '../auth/session.service';
+
+export type ServerOrderStatus =
+  | 'Booked'
+  | 'Arrived'
+  | 'Preparing'
+  | 'Ready'
+  | 'Collected'
+  | 'Cancelled'
+  | 'Expired';
+
+export interface OrderDTO {
+  id: string;
+  shortCode: string;
+  userId: string;
+  userName: string;
+  userEmail: string;
+  status: ServerOrderStatus;
+  totalAmount: number;
+  paymentStatus: string;
+  paymentMethod: string;
+  paymentProviderRef: string | null;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+  refundStatus: string;
+  refundId: string | null;
+  pickupTimeSlot: string | null;
+  pickupLocation: string;
+  cancellationReason: string | null;
+  version: number;
+  createdAt: number;
+  arrivedAt: number | null;
+  preparingAt: number | null;
+  readyAt: number | null;
+  collectedAt: number | null;
+  cancelledAt: number | null;
+  expiredAt: number | null;
+  expiresAt: number;
+  updatedAt: number;
+  items: Array<{
+    id: string;
+    foodId: string;
+    name: string;
+    price: number;
+    quantity: number;
+    lineTotal: number;
+  }>;
+  arrivalToken?: {
+    token: string;
+    expiresAt: number;
+    usedAt: number | null;
+  } | null;
+  collectionToken?: {
+    token: string;
+    expiresAt: number;
+    usedAt: number | null;
+  } | null;
+  events?: Array<{
+    id: string;
+    fromStatus: string | null;
+    toStatus: string;
+    actorId: string | null;
+    actorRole: string | null;
+    note: string | null;
+    createdAt: number;
+  }>;
+}
+
+function hydrateOrder(db: ReturnType<typeof getDb>, row: Record<string, unknown>, includeTokens: boolean): OrderDTO {
+  const orderId = String(row.id);
+  const itemRows = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as Array<Record<string, unknown>>;
+  const eventRows = db.prepare('SELECT * FROM order_events WHERE order_id = ? ORDER BY created_at ASC').all(orderId) as Array<Record<string, unknown>>;
+
+  let arrivalToken: OrderDTO['arrivalToken'] = null;
+  let collectionToken: OrderDTO['collectionToken'] = null;
+
+  if (includeTokens) {
+    const arrRow = db.prepare('SELECT token_value, expires_at, used_at FROM arrival_tokens WHERE order_id = ?').get(orderId) as Record<string, unknown> | undefined;
+    if (arrRow) {
+      arrivalToken = {
+        token: String(arrRow.token_value),
+        expiresAt: Number(arrRow.expires_at),
+        usedAt: arrRow.used_at ? Number(arrRow.used_at) : null,
+      };
+    }
+
+    const colRow = db.prepare('SELECT token_value, expires_at, used_at FROM collection_tokens WHERE order_id = ?').get(orderId) as Record<string, unknown> | undefined;
+    if (colRow) {
+      collectionToken = {
+        token: String(colRow.token_value),
+        expiresAt: Number(colRow.expires_at),
+        usedAt: colRow.used_at ? Number(colRow.used_at) : null,
+      };
+    }
+  }
+
+  return {
+    id: orderId,
+    shortCode: String(row.short_code),
+    userId: String(row.user_id),
+    userName: String(row.user_name),
+    userEmail: String(row.user_email),
+    status: String(row.status) as ServerOrderStatus,
+    totalAmount: Number(row.total_amount),
+    paymentStatus: String(row.payment_status),
+    paymentMethod: String(row.payment_method),
+    paymentProviderRef: row.payment_provider_ref ? String(row.payment_provider_ref) : null,
+    razorpayOrderId: row.razorpay_order_id ? String(row.razorpay_order_id) : null,
+    razorpayPaymentId: row.razorpay_payment_id ? String(row.razorpay_payment_id) : null,
+    refundStatus: String(row.refund_status || 'NONE'),
+    refundId: row.refund_id ? String(row.refund_id) : null,
+    pickupTimeSlot: row.pickup_time_slot ? String(row.pickup_time_slot) : null,
+    pickupLocation: String(row.pickup_location || 'Main Canteen Counter'),
+    cancellationReason: row.cancellation_reason ? String(row.cancellation_reason) : null,
+    version: Number(row.version),
+    createdAt: Number(row.created_at),
+    arrivedAt: row.arrived_at ? Number(row.arrived_at) : null,
+    preparingAt: row.preparing_at ? Number(row.preparing_at) : null,
+    readyAt: row.ready_at ? Number(row.ready_at) : null,
+    collectedAt: row.collected_at ? Number(row.collected_at) : null,
+    cancelledAt: row.cancelled_at ? Number(row.cancelled_at) : null,
+    expiredAt: row.expired_at ? Number(row.expired_at) : null,
+    expiresAt: Number(row.expires_at),
+    updatedAt: Number(row.updated_at),
+    items: itemRows.map((i) => ({
+      id: String(i.id),
+      foodId: String(i.food_item_id),
+      name: String(i.item_name),
+      price: Number(i.unit_price),
+      quantity: Number(i.quantity),
+      lineTotal: Number(i.line_total),
+    })),
+    arrivalToken,
+    collectionToken,
+    events: eventRows.map((e) => ({
+      id: String(e.id),
+      fromStatus: e.from_status ? String(e.from_status) : null,
+      toStatus: String(e.to_status),
+      actorId: e.actor_id ? String(e.actor_id) : null,
+      actorRole: e.actor_role ? String(e.actor_role) : null,
+      note: e.note ? String(e.note) : null,
+      createdAt: Number(e.created_at),
+    })),
+  };
+}
 
 export class OrderService {
-  static async processNewOrder(order: any, user: any) {
-    const pdfBuffer = await PdfService.generateOrderReceiptPdf(order, user);
-    const notifications = await NotificationService.sendOrderNotifications(order, user, pdfBuffer);
-    const shortOrderId = order.id.includes('-') ? order.id.split('-')[1] : order.id;
-    const itemsSummary = order.items.map((i: any) => `${i.quantity}x ${i.name}`).join(', ');
-    const message = `Order #${shortOrderId} Placed! ${itemsSummary}. Total: Rs. ${order.total}.`;
+  /**
+   * Releases reserved stock for any Booked orders whose arrival window has expired.
+   */
+  static expireStaleOrders(now = Date.now()): number {
+    return runTransaction((db) => {
+      const stale = db.prepare(`
+        SELECT id, version FROM orders WHERE status = 'Booked' AND expires_at < ?
+      `).all(now) as Array<{ id: string; version: number }>;
 
-    return {
-      success: true,
-      message,
-      emailPreviewUrl: notifications.emailPreviewUrl,
-      isMockWhatsApp: notifications.isMockWhatsApp,
-      whatsappError: notifications.whatsappError,
-    };
-  }
+      let count = 0;
+      for (const ord of stale) {
+        const items = db.prepare('SELECT food_item_id, quantity FROM order_items WHERE order_id = ?').all(ord.id) as Array<{ food_item_id: string; quantity: number }>;
+        for (const item of items) {
+          db.prepare(`
+            UPDATE inventory
+            SET reserved_quantity = MAX(0, reserved_quantity - ?), version = version + 1, updated_at = ?
+            WHERE food_item_id = ?
+          `).run(item.quantity, now, item.food_item_id);
 
-  static async getReceiptPdf(orderId: string): Promise<Buffer | null> {
-    let pdfBuffer = PdfService.getCachedReceipt(orderId);
-    if (!pdfBuffer) {
-      try {
-        const orderDoc = await getDoc(doc(db, 'orders', orderId));
-        if (orderDoc.exists()) {
-          const order = orderDoc.data();
-          let user = { name: order.userName || 'Customer', email: 'N/A' };
-          if (order.userId) {
-            const userDoc = await getDoc(doc(db, 'users', order.userId));
-            if (userDoc.exists()) user = userDoc.data() as any;
-          }
-          pdfBuffer = await PdfService.generateOrderReceiptPdf({ ...order, id: orderId }, user);
+          db.prepare(`
+            INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at)
+            VALUES (?, ?, 0, ?, 'ORDER_EXPIRED_RELEASE', ?, 'SYSTEM', ?)
+          `).run(`mov_${generateRandomHex(8)}`, item.food_item_id, -item.quantity, ord.id, now);
         }
-      } catch (e) {
-        console.error('Fallback Firestore fetch for receipt failed:', e);
+
+        const res = db.prepare(`
+          UPDATE orders
+          SET status = 'Expired', expired_at = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND status = 'Booked' AND version = ?
+        `).run(now, now, ord.id, ord.version);
+
+        if (res.changes > 0) {
+          db.prepare(`
+            INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+            VALUES (?, ?, 'Booked', 'Expired', 'SYSTEM', 'SYSTEM', 'Arrival token expired; reserved stock released', ?)
+          `).run(`evt_${generateRandomHex(8)}`, ord.id, now);
+          count++;
+        }
       }
-    }
-    return pdfBuffer;
+      return count;
+    });
   }
 
-  static async updateOrderStatus(order: any, newStatus: string, user: any) {
-    const notifications = await NotificationService.sendStatusUpdateNotifications(order, newStatus, user);
-    return {
-      success: true,
-      emailPreviewUrl: notifications.emailPreviewUrl,
-      isMockWhatsApp: notifications.isMockWhatsApp,
-      whatsappError: notifications.whatsappError,
+  /**
+   * Server-authoritative atomic order creation with durable idempotency.
+   */
+  static createOrder(
+    user: SafeUser,
+    input: {
+      items: Array<{ foodId: string; quantity: number }>;
+      pickupTimeSlot?: string;
+      pickupLocation?: string;
+      paymentMethod?: 'RAZORPAY' | 'COUNTER';
+    },
+    idempotencyKey?: string,
+    ipAddress?: string
+  ): { order: OrderDTO; replayed: boolean; payment: ReturnType<typeof PaymentAdapter.initiatePayment> } {
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      throw Object.assign(new Error('Order must contain at least one item'), { statusCode: 400 });
+    }
+
+    // Aggregate quantities per foodId and validate
+    const qtyByFood = new Map<string, number>();
+    for (const rawItem of input.items) {
+      const foodId = String(rawItem?.foodId || '').trim();
+      const qty = Number(rawItem?.quantity);
+      if (!foodId || !Number.isInteger(qty) || qty <= 0 || qty > 50) {
+        throw Object.assign(new Error('Each order item must have a valid foodId and integer quantity (1-50)'), { statusCode: 400 });
+      }
+      qtyByFood.set(foodId, (qtyByFood.get(foodId) || 0) + qty);
+    }
+
+    const normalizedPayload = {
+      items: Array.from(qtyByFood.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([foodId, quantity]) => ({ foodId, quantity })),
+      pickupTimeSlot: input.pickupTimeSlot || null,
+      pickupLocation: input.pickupLocation || 'Main Canteen Counter',
     };
+    const payloadHash = canonicalPayloadHash(normalizedPayload);
+    const effectiveIdemKey = (idempotencyKey || '').trim() || `auto_${generateRandomHex(12)}`;
+
+    this.expireStaleOrders();
+
+    const txResult = runTransaction((db) => {
+      // 1. Check durable idempotency record
+      const existingIdem = db.prepare(`
+        SELECT payload_hash, status_code, response_json
+        FROM idempotency_requests
+        WHERE idempotency_key = ? AND user_id = ? AND endpoint = 'POST /api/orders'
+      `).get(effectiveIdemKey, user.id) as { payload_hash: string; status_code: number; response_json: string } | undefined;
+
+      if (existingIdem) {
+        if (existingIdem.payload_hash !== payloadHash) {
+          throw Object.assign(
+            new Error('Idempotency key reused with a different request payload'),
+            { statusCode: 409 }
+          );
+        }
+        const parsed = JSON.parse(existingIdem.response_json);
+        return { order: parsed.order as OrderDTO, replayed: true, payment: parsed.payment };
+      }
+
+      const now = Date.now();
+      const expiresAt = now + config.tokenTtlMs;
+      const orderId = `ORD-${now}-${generateRandomHex(3).toUpperCase()}`;
+      const shortCode = `CC-${generateRandomHex(3).toUpperCase()}`;
+
+      let totalAmount = 0;
+      const resolvedItems: Array<{ foodId: string; name: string; price: number; quantity: number; lineTotal: number }> = [];
+
+      // 2. Validate items, compute server-authoritative prices, and reserve stock atomically
+      for (const [foodId, quantity] of normalizedPayload.items.map((i) => [i.foodId, i.quantity] as const)) {
+        const foodRow = db.prepare(`
+          SELECT f.id, f.name, f.price, f.is_available, f.is_active, i.stock_quantity, i.reserved_quantity
+          FROM food_items f
+          JOIN inventory i ON i.food_item_id = f.id
+          WHERE f.id = ?
+        `).get(foodId) as Record<string, unknown> | undefined;
+
+        if (!foodRow) {
+          throw Object.assign(new Error(`Food item '${foodId}' not found`), { statusCode: 404 });
+        }
+        if (!foodRow.is_active || !foodRow.is_available) {
+          throw Object.assign(new Error(`Food item '${String(foodRow.name)}' is currently unavailable`), { statusCode: 409 });
+        }
+
+        const reserveRes = db.prepare(`
+          UPDATE inventory
+          SET reserved_quantity = reserved_quantity + ?, version = version + 1, updated_at = ?
+          WHERE food_item_id = ? AND (stock_quantity - reserved_quantity) >= ?
+        `).run(quantity, now, foodId, quantity);
+
+        if (reserveRes.changes === 0) {
+          const avail = Math.max(0, Number(foodRow.stock_quantity) - Number(foodRow.reserved_quantity));
+          throw Object.assign(
+            new Error(`Insufficient stock for '${String(foodRow.name)}'. Requested ${quantity}, available ${avail}.`),
+            { statusCode: 409 }
+          );
+        }
+
+        const unitPrice = Number(foodRow.price);
+        const lineTotal = Math.round(unitPrice * quantity * 100) / 100;
+        totalAmount = Math.round((totalAmount + lineTotal) * 100) / 100;
+        resolvedItems.push({
+          foodId,
+          name: String(foodRow.name),
+          price: unitPrice,
+          quantity,
+          lineTotal,
+        });
+      }
+
+      const payment = PaymentAdapter.initiatePayment(orderId, totalAmount);
+      const requestedCounter = input.paymentMethod === 'COUNTER';
+      const initialPaymentStatus = requestedCounter
+        ? payment.integrationStatus === 'ACTIVE'
+          ? 'COUNTER'
+          : 'NOT_INTEGRATED'
+        : payment.paymentStatus;
+      const initialPaymentMethod = requestedCounter
+        ? 'COUNTER'
+        : payment.integrationStatus === 'ACTIVE'
+        ? 'RAZORPAY'
+        : payment.integrationStatus;
+
+      // 3. Persist Order
+      db.prepare(`
+        INSERT INTO orders (
+          id, short_code, user_id, user_name, user_email, status, total_amount,
+          payment_status, payment_method, payment_provider_ref, pickup_time_slot,
+          pickup_location, version, created_at, expires_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'Booked', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+      `).run(
+        orderId,
+        shortCode,
+        user.id,
+        user.name,
+        user.email,
+        totalAmount,
+        initialPaymentStatus,
+        initialPaymentMethod,
+        payment.providerReference,
+        normalizedPayload.pickupTimeSlot,
+        normalizedPayload.pickupLocation,
+        now,
+        expiresAt,
+        now
+      );
+
+      // 4. Persist OrderItems & InventoryMovements
+      for (const item of resolvedItems) {
+        db.prepare(`
+          INSERT INTO order_items (id, order_id, food_item_id, item_name, unit_price, quantity, line_total)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(`oi_${generateRandomHex(8)}`, orderId, item.foodId, item.name, item.price, item.quantity, item.lineTotal);
+
+        db.prepare(`
+          INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at)
+          VALUES (?, ?, 0, ?, 'ORDER_RESERVATION', ?, ?, ?)
+        `).run(`mov_${generateRandomHex(8)}`, item.foodId, item.quantity, orderId, user.id, now);
+      }
+
+      // 5. Generate purpose-specific, single-use Arrival Token
+      const rawArrivalToken = generateVerificationToken('ARR');
+      db.prepare(`
+        INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(`arr_${generateRandomHex(8)}`, orderId, sha256(rawArrivalToken), rawArrivalToken, expiresAt, now);
+
+      // 6. Persist OrderEvent
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, NULL, 'Booked', ?, ?, 'Order created and stock reserved', ?)
+      `).run(`evt_${generateRandomHex(8)}`, orderId, user.id, user.role, now);
+
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      const orderDto = hydrateOrder(db, orderRow, true);
+
+      // 7. Persist Idempotency record
+      const responsePayload = { order: orderDto, payment };
+      db.prepare(`
+        INSERT INTO idempotency_requests (id, idempotency_key, user_id, endpoint, payload_hash, status_code, response_json, created_at)
+        VALUES (?, ?, ?, 'POST /api/orders', ?, 201, ?, ?)
+      `).run(`idem_${generateRandomHex(8)}`, effectiveIdemKey, user.id, payloadHash, JSON.stringify(responsePayload), now);
+
+      return { order: orderDto, replayed: false, payment };
+    });
+
+    if (!txResult.replayed) {
+      AuditService.log({
+        actorId: user.id,
+        actorRole: user.role,
+        action: 'ORDER_CREATED',
+        entityType: 'orders',
+        entityId: txResult.order.id,
+        details: { totalAmount: txResult.order.totalAmount, itemCount: txResult.order.items.length },
+        ipAddress,
+      });
+    }
+
+    return txResult;
+  }
+
+  static listOrders(user: SafeUser): OrderDTO[] {
+    this.expireStaleOrders();
+    const db = getDb();
+    const isStaff = ['STAFF', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'ADMIN', 'SUPER_ADMIN'].includes(
+      user.role.toUpperCase()
+    );
+
+    const rows = isStaff
+      ? (db.prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200').all() as Array<Record<string, unknown>>)
+      : (db.prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(user.id) as Array<Record<string, unknown>>);
+
+    return rows.map((r) => hydrateOrder(db, r, !isStaff || String(r.user_id) === user.id));
+  }
+
+  static getOrderById(orderId: string, user: SafeUser): OrderDTO {
+    this.expireStaleOrders();
+    const db = getDb();
+    const row = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+    }
+    const isStaff = ['STAFF', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'ADMIN', 'SUPER_ADMIN'].includes(
+      user.role.toUpperCase()
+    );
+    if (!isStaff && String(row.user_id) !== user.id) {
+      throw Object.assign(new Error('Forbidden: you cannot access another user order'), { statusCode: 403 });
+    }
+    return hydrateOrder(db, row, !isStaff || String(row.user_id) === user.id);
+  }
+
+  /**
+   * Kitchen staff verifies student's Arrival Token: Booked -> Arrived.
+   */
+  static verifyArrival(
+    input: { token: string; orderId?: string; expectedVersion?: number },
+    staffUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const rawToken = (input.token || '').trim().toUpperCase();
+    if (!rawToken) {
+      throw Object.assign(new Error('Arrival token is required'), { statusCode: 400 });
+    }
+    this.expireStaleOrders();
+
+    const updated = runTransaction((db) => {
+      const tokenHash = sha256(rawToken);
+      const arrRow = db.prepare('SELECT * FROM arrival_tokens WHERE token_hash = ?').get(tokenHash) as Record<string, unknown> | undefined;
+
+      if (!arrRow) {
+        const colMatch = db.prepare('SELECT id FROM collection_tokens WHERE token_hash = ?').get(tokenHash);
+        if (colMatch) {
+          throw Object.assign(new Error('Collection token cannot be used for arrival verification'), { statusCode: 400 });
+        }
+        throw Object.assign(new Error('Invalid arrival token'), { statusCode: 400 });
+      }
+
+      if (arrRow.used_at !== null && arrRow.used_at !== undefined) {
+        throw Object.assign(new Error('Arrival token has already been used (replay rejected)'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      if (Number(arrRow.expires_at) < now) {
+        throw Object.assign(new Error('Arrival token has expired'), { statusCode: 410 });
+      }
+
+      const targetOrderId = String(arrRow.order_id);
+      if (input.orderId && input.orderId !== targetOrderId) {
+        throw Object.assign(new Error('Arrival token does not match the specified order'), { statusCode: 400 });
+      }
+
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown> | undefined;
+      if (!orderRow) {
+        throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+      }
+      if (orderRow.status !== 'Booked') {
+        throw Object.assign(new Error(`Cannot verify arrival for order in status '${String(orderRow.status)}'`), { statusCode: 409 });
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (input.expectedVersion !== undefined && Number(input.expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      db.prepare('UPDATE arrival_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').run(
+        now,
+        staffUser.id,
+        String(arrRow.id)
+      );
+
+      const upd = db.prepare(`
+        UPDATE orders
+        SET status = 'Arrived', arrived_at = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ? AND status = 'Booked'
+      `).run(now, now, targetOrderId, currentVersion);
+
+      if (upd.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Booked', 'Arrived', ?, ?, 'Arrival token verified by kitchen staff', ?)
+      `).run(`evt_${generateRandomHex(8)}`, targetOrderId, staffUser.id, staffUser.role, now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, false);
+    });
+
+    AuditService.log({
+      actorId: staffUser.id,
+      actorRole: staffUser.role,
+      action: 'ORDER_ARRIVAL_VERIFIED',
+      entityType: 'orders',
+      entityId: updated.id,
+      ipAddress,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Kitchen staff starts preparation: Arrived -> Preparing (strictly rejects Booked!).
+   */
+  static startPreparing(
+    orderId: string,
+    expectedVersion: number | undefined,
+    staffUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const updated = runTransaction((db) => {
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      if (!orderRow) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+
+      if (orderRow.status !== 'Arrived') {
+        throw Object.assign(
+          new Error(`Cannot start preparation from status '${String(orderRow.status)}'. Arrival must be verified first.`),
+          { statusCode: 409 }
+        );
+      }
+
+      if (
+        (orderRow.payment_method === 'RAZORPAY' || orderRow.payment_status === 'FAILED') &&
+        orderRow.payment_status !== 'PAID'
+      ) {
+        throw Object.assign(
+          new Error(`Cannot start food preparation: online payment is not confirmed (${String(orderRow.payment_status)}).`),
+          { statusCode: 409 }
+        );
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (expectedVersion !== undefined && Number(expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      const res = db.prepare(`
+        UPDATE orders
+        SET status = 'Preparing', preparing_at = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ? AND status = 'Arrived'
+      `).run(now, now, orderId, currentVersion);
+
+      if (res.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Arrived', 'Preparing', ?, ?, 'Kitchen started preparation', ?)
+      `).run(`evt_${generateRandomHex(8)}`, orderId, staffUser.id, staffUser.role, now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, false);
+    });
+
+    AuditService.log({
+      actorId: staffUser.id,
+      actorRole: staffUser.role,
+      action: 'ORDER_PREPARING_STARTED',
+      entityType: 'orders',
+      entityId: orderId,
+      ipAddress,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Kitchen staff marks order ready and issues single-use Collection Token: Preparing -> Ready.
+   */
+  static markReady(
+    orderId: string,
+    expectedVersion: number | undefined,
+    staffUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const updated = runTransaction((db) => {
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      if (!orderRow) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+
+      if (orderRow.status !== 'Preparing') {
+        throw Object.assign(
+          new Error(`Cannot mark ready from status '${String(orderRow.status)}'. Order must be Preparing.`),
+          { statusCode: 409 }
+        );
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (expectedVersion !== undefined && Number(expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      const res = db.prepare(`
+        UPDATE orders
+        SET status = 'Ready', ready_at = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ? AND status = 'Preparing'
+      `).run(now, now, orderId, currentVersion);
+
+      if (res.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      const rawCollectionToken = generateVerificationToken('COL');
+      const colExpiresAt = now + config.tokenTtlMs;
+      db.prepare(`
+        INSERT INTO collection_tokens (id, order_id, token_hash, token_value, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(`col_${generateRandomHex(8)}`, orderId, sha256(rawCollectionToken), rawCollectionToken, colExpiresAt, now);
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Preparing', 'Ready', ?, ?, 'Order marked ready and collection token issued', ?)
+      `).run(`evt_${generateRandomHex(8)}`, orderId, staffUser.id, staffUser.role, now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, false);
+    });
+
+    AuditService.log({
+      actorId: staffUser.id,
+      actorRole: staffUser.role,
+      action: 'ORDER_MARKED_READY',
+      entityType: 'orders',
+      entityId: orderId,
+      ipAddress,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Kitchen staff verifies student's Collection Token: Ready -> Collected and finalizes stock deduction.
+   */
+  static verifyCollection(
+    input: { token: string; orderId?: string; expectedVersion?: number },
+    staffUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const rawToken = (input.token || '').trim().toUpperCase();
+    if (!rawToken) {
+      throw Object.assign(new Error('Collection token is required'), { statusCode: 400 });
+    }
+
+    const updated = runTransaction((db) => {
+      const tokenHash = sha256(rawToken);
+      const colRow = db.prepare('SELECT * FROM collection_tokens WHERE token_hash = ?').get(tokenHash) as Record<string, unknown> | undefined;
+
+      if (!colRow) {
+        const arrMatch = db.prepare('SELECT id FROM arrival_tokens WHERE token_hash = ?').get(tokenHash);
+        if (arrMatch) {
+          throw Object.assign(new Error('Arrival token cannot be used for collection verification'), { statusCode: 400 });
+        }
+        throw Object.assign(new Error('Invalid collection token'), { statusCode: 400 });
+      }
+
+      if (colRow.used_at !== null && colRow.used_at !== undefined) {
+        throw Object.assign(new Error('Collection token has already been used (replay rejected)'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      if (Number(colRow.expires_at) < now) {
+        throw Object.assign(new Error('Collection token has expired'), { statusCode: 410 });
+      }
+
+      const targetOrderId = String(colRow.order_id);
+      if (input.orderId && input.orderId !== targetOrderId) {
+        throw Object.assign(new Error('Collection token does not match the specified order'), { statusCode: 400 });
+      }
+
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown> | undefined;
+      if (!orderRow) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+      if (orderRow.status !== 'Ready') {
+        throw Object.assign(new Error(`Cannot verify collection for order in status '${String(orderRow.status)}'`), { statusCode: 409 });
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (input.expectedVersion !== undefined && Number(input.expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      db.prepare('UPDATE collection_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').run(
+        now,
+        staffUser.id,
+        String(colRow.id)
+      );
+
+      // Finalize stock deduction and release reservation
+      const items = db.prepare('SELECT food_item_id, quantity FROM order_items WHERE order_id = ?').all(targetOrderId) as Array<{ food_item_id: string; quantity: number }>;
+      for (const item of items) {
+        db.prepare(`
+          UPDATE inventory
+          SET stock_quantity = MAX(0, stock_quantity - ?),
+              reserved_quantity = MAX(0, reserved_quantity - ?),
+              version = version + 1,
+              updated_at = ?
+          WHERE food_item_id = ?
+        `).run(item.quantity, item.quantity, now, item.food_item_id);
+
+        db.prepare(`
+          INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at)
+          VALUES (?, ?, ?, ?, 'ORDER_COLLECTED_FULFILLMENT', ?, ?, ?)
+        `).run(`mov_${generateRandomHex(8)}`, item.food_item_id, -item.quantity, -item.quantity, targetOrderId, staffUser.id, now);
+      }
+
+      const upd = db.prepare(`
+        UPDATE orders
+        SET status = 'Collected', collected_at = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ? AND status = 'Ready'
+      `).run(now, now, targetOrderId, currentVersion);
+
+      if (upd.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Ready', 'Collected', ?, ?, 'Collection token verified and order handed over', ?)
+      `).run(`evt_${generateRandomHex(8)}`, targetOrderId, staffUser.id, staffUser.role, now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, false);
+    });
+
+    AuditService.log({
+      actorId: staffUser.id,
+      actorRole: staffUser.role,
+      action: 'ORDER_COLLECTION_VERIFIED',
+      entityType: 'orders',
+      entityId: updated.id,
+      ipAddress,
+    });
+
+    return updated;
+  }
+
+  /**
+   * Cancels an order ONLY before arrival is recorded (status === 'Booked') and releases reserved stock.
+   * If the order was paid via Razorpay, requests a real provider refund and records the disposition.
+   */
+  static async cancelOrder(
+    orderId: string,
+    input: { reason?: string; expectedVersion?: number },
+    actor: SafeUser,
+    ipAddress?: string
+  ): Promise<OrderDTO> {
+    this.expireStaleOrders();
+
+    const updated = runTransaction((db) => {
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      if (!orderRow) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+
+      const isStaff = ['STAFF', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'ADMIN', 'SUPER_ADMIN'].includes(
+        actor.role.toUpperCase()
+      );
+      if (!isStaff && String(orderRow.user_id) !== actor.id) {
+        throw Object.assign(new Error('Forbidden: you cannot cancel another user order'), { statusCode: 403 });
+      }
+
+      if (orderRow.status !== 'Booked') {
+        throw Object.assign(
+          new Error(`Cancellation is only permitted before arrival is recorded (current status: '${String(orderRow.status)}')`),
+          { statusCode: 409 }
+        );
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (input.expectedVersion !== undefined && Number(input.expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      const items = db.prepare('SELECT food_item_id, quantity FROM order_items WHERE order_id = ?').all(orderId) as Array<{ food_item_id: string; quantity: number }>;
+      for (const item of items) {
+        db.prepare(`
+          UPDATE inventory
+          SET reserved_quantity = MAX(0, reserved_quantity - ?), version = version + 1, updated_at = ?
+          WHERE food_item_id = ?
+        `).run(item.quantity, now, item.food_item_id);
+
+        db.prepare(`
+          INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at)
+          VALUES (?, ?, 0, ?, 'ORDER_CANCELLED_RELEASE', ?, ?, ?)
+        `).run(`mov_${generateRandomHex(8)}`, item.food_item_id, -item.quantity, orderId, actor.id, now);
+      }
+
+      const res = db.prepare(`
+        UPDATE orders
+        SET status = 'Cancelled', cancelled_at = ?, cancellation_reason = ?, version = version + 1, updated_at = ?
+        WHERE id = ? AND version = ? AND status = 'Booked'
+      `).run(now, (input.reason || 'Cancelled by user').trim(), now, orderId, currentVersion);
+
+      if (res.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Booked', 'Cancelled', ?, ?, ?, ?)
+      `).run(`evt_${generateRandomHex(8)}`, orderId, actor.id, actor.role, (input.reason || 'Order cancelled').trim(), now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, String(orderRow.user_id) === actor.id);
+    });
+
+    let finalOrder = updated;
+    if (updated.paymentStatus === 'PAID' && updated.razorpayPaymentId) {
+      const refund = await PaymentAdapter.requestRefund(updated.razorpayPaymentId, updated.totalAmount);
+      const now = Date.now();
+      finalOrder = runTransaction((db) => {
+        const nextPayStatus = refund.refundStatus === 'PROCESSED' ? 'REFUNDED' : 'PAID';
+        db.prepare(`
+          UPDATE orders
+          SET refund_status = ?, refund_id = ?, payment_status = ?, updated_at = ?
+          WHERE id = ?
+        `).run(refund.refundStatus, refund.providerReference, nextPayStatus, now, orderId);
+
+        if (refund.providerReference) {
+          db.prepare(`
+            UPDATE payments
+            SET status = ?, refund_id = ?, updated_at = ?
+            WHERE razorpay_payment_id = ?
+          `).run(refund.refundStatus === 'PROCESSED' ? 'REFUNDED' : 'REFUND_PENDING', refund.providerReference, now, updated.razorpayPaymentId);
+        }
+
+        const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+        return hydrateOrder(db, refreshed, updated.userId === actor.id);
+      });
+    }
+
+    AuditService.log({
+      actorId: actor.id,
+      actorRole: actor.role,
+      action: 'ORDER_CANCELLED',
+      entityType: 'orders',
+      entityId: orderId,
+      details: { reason: input.reason || 'Cancelled by user', refundStatus: finalOrder.refundStatus },
+      ipAddress,
+    });
+
+    return finalOrder;
   }
 }

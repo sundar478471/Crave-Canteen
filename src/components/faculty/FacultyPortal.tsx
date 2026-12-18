@@ -13,7 +13,6 @@ import { AddMoneyModal } from '../wallet/AddMoneyModal';
 import { EditProfileModal } from '../profile/EditProfileModal';
 import { ChangePasswordModal } from '../profile/ChangePasswordModal';
 import { SupportForms } from '../support/SupportForms';
-import { api } from '../../services/api/apiClient';
 import { 
   Search, ShieldCheck, Sparkles, Leaf, Utensils, Heart, 
   Wallet, Plus, ClipboardList, CheckCircle2, ArrowRight, RotateCcw, Clock, Bell, User as UserIcon
@@ -32,6 +31,7 @@ interface FacultyPortalProps {
   onUserUpdated: (user: User) => void;
   activePathTab?: NavTab;
   onNavigateTab: (tab: NavTab) => void;
+  onRefreshData?: () => void;
 }
 
 export const FacultyPortal: React.FC<FacultyPortalProps> = ({
@@ -46,7 +46,8 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
   onLogout,
   onUserUpdated,
   activePathTab = 'home',
-  onNavigateTab
+  onNavigateTab,
+  onRefreshData
 }) => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -68,7 +69,7 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
 
   // Orders Tab Filter State
-  const [orderFilter, setOrderFilter] = useState<'All' | 'Preparing' | 'Ready' | 'Completed' | 'Cancelled'>('All');
+  const [orderFilter, setOrderFilter] = useState<'All' | 'Booked' | 'Arrived' | 'Preparing' | 'Ready' | 'Completed' | 'Cancelled'>('All');
 
   // Notifications State
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
@@ -76,8 +77,11 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
 
   // Favorites heart toggle
   const userFavorites = currentUser.favorites || [];
-  const handleToggleFavorite = async (foodId: string) => {
-    const updatedFavs = await api.toggleFavorite(currentUser.id, foodId);
+  const handleToggleFavorite = (foodId: string) => {
+    const exists = userFavorites.includes(foodId);
+    const updatedFavs = exists
+      ? userFavorites.filter((id) => id !== foodId)
+      : [...userFavorites, foodId];
     onUserUpdated({ ...currentUser, favorites: updatedFavs });
   };
 
@@ -131,10 +135,12 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
   const filteredOrders = useMemo(() => {
     return orders.filter(o => {
       if (orderFilter === 'All') return true;
+      if (orderFilter === 'Booked') return o.status === OrderStatus.BOOKED;
+      if (orderFilter === 'Arrived') return o.status === OrderStatus.ARRIVED;
       if (orderFilter === 'Preparing') return o.status === OrderStatus.PREPARING || o.status === OrderStatus.ACCEPTED;
       if (orderFilter === 'Ready') return o.status === OrderStatus.READY;
       if (orderFilter === 'Completed') return o.status === OrderStatus.COLLECTED || (o.status as string) === 'Completed';
-      if (orderFilter === 'Cancelled') return o.status === OrderStatus.CANCELLED;
+      if (orderFilter === 'Cancelled') return o.status === OrderStatus.CANCELLED || o.status === OrderStatus.EXPIRED;
       return true;
     });
   }, [orders, orderFilter]);
@@ -206,63 +212,41 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
           {/* 1. FACULTY DASHBOARD PAGE (/faculty) */}
           {/* ================================================================= */}
           {activePathTab === 'home' && (
-            <div className="space-y-6 animate-fadeIn">
-              
-              {/* Header Greeting */}
-              <div className="flex justify-between items-start">
-                <div>
-                  <h1 className="text-2xl sm:text-3xl font-black text-slate-900 dark:text-white tracking-tight">
-                    Good Morning, <br className="sm:hidden" />
-                    <span className="text-orange-600 dark:text-orange-500">{currentUser.name}</span>
-                  </h1>
-                  <p className="text-xs sm:text-sm font-extrabold uppercase tracking-widest text-slate-500 dark:text-slate-400 mt-1">
-                    GOOD FOOD • BRIGHTER MINDS
+            <div className="space-y-6">
+              {/* Compact Faculty Ordering Header */}
+              <div className="bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <h1 className="text-xl sm:text-2xl font-semibold text-zinc-900 dark:text-zinc-100 tracking-tight">
+                      Welcome back, {currentUser.name}
+                    </h1>
+                    <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 text-xs font-medium">
+                      Faculty
+                    </span>
+                  </div>
+                  <p className="text-sm text-zinc-600 dark:text-zinc-400">
+                    Faculty express counter ordering with live portion availability.
                   </p>
                 </div>
 
-                <span className="px-3.5 py-1.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-500/30 font-black text-xs uppercase tracking-wider shadow-xs">
-                  Faculty Portal
-                </span>
-              </div>
-
-              {/* Campus Visual Hero Banner */}
-              <div className="relative rounded-3xl overflow-hidden p-6 sm:p-8 bg-gradient-to-br from-orange-600 via-amber-600 to-emerald-700 text-white shadow-xl shadow-orange-600/20">
-                <div 
-                  className="absolute inset-0 bg-cover bg-center opacity-20 mix-blend-overlay"
-                  style={{ backgroundImage: "url('/canteen_bg.jpg')" }}
-                />
-                <div className="relative z-10 max-w-xl space-y-4">
-                  <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-xs font-bold">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-200" />
-                    <span>Faculty Dining & Express Ordering</span>
+                <div className="flex items-center gap-2 w-full md:w-auto md:min-w-[340px]">
+                  <div className="relative flex-1">
+                    <Search className="w-4 h-4 absolute left-3 top-2.5 text-zinc-400" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search menu items..."
+                      className="w-full pl-9 pr-3 py-2 text-sm rounded-lg bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:border-orange-600"
+                    />
                   </div>
-                  <h2 className="text-2xl sm:text-4xl font-black tracking-tight leading-tight">
-                    Fresh Campus Meals, <br />
-                    Tailored for Productive Minds
-                  </h2>
-                  <p className="text-xs sm:text-sm font-medium text-orange-100 leading-relaxed">
-                    Enjoy quick express counter pickup, wallet payments, and pre-ordered healthy meals designed for faculty schedules.
-                  </p>
-
-                  {/* Search Bar in Hero */}
-                  <div className="pt-2">
-                    <div className="relative max-w-lg">
-                      <Search className="w-4 h-4 absolute left-3.5 top-3.5 text-slate-400" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder="Search for food, cuisine or category..."
-                        className="w-full pl-10 pr-24 py-3 text-xs sm:text-sm font-medium rounded-2xl bg-white text-slate-900 shadow-lg placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-500"
-                      />
-                      <button
-                        onClick={() => onNavigateTab('menu')}
-                        className="absolute right-2 top-2 px-3.5 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
-                      >
-                        Explore
-                      </button>
-                    </div>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigateTab('menu')}
+                    className="px-4 py-2 rounded-lg bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-700 text-white text-sm font-medium shrink-0 transition-colors cursor-pointer"
+                  >
+                    Full Menu
+                  </button>
                 </div>
               </div>
 
@@ -491,7 +475,7 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
               onClearCart={onClearCart}
               currentUser={currentUser}
               onOrderSuccess={(ord) => setSuccessOrder(ord)}
-              onWalletUpdated={() => onUserUpdated(currentUser)}
+              onWalletUpdated={() => { if (onRefreshData) onRefreshData(); }}
               onNavigateToMenu={() => onNavigateTab('menu')}
             />
           )}
@@ -500,26 +484,26 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
           {/* 3. MY ORDERS PAGE (/faculty/orders) */}
           {/* ================================================================= */}
           {activePathTab === 'orders' && (
-            <div className="space-y-6 animate-fadeIn">
+            <div className="space-y-6">
               <div>
-                <h1 className="text-2xl font-black text-slate-900 dark:text-white">
-                  Faculty Orders & Quick Reorder
+                <h1 className="text-xl font-semibold text-zinc-900 dark:text-zinc-100">
+                  Faculty Orders &amp; Quick Reorder
                 </h1>
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mt-0.5">
-                  Track current slips and reorder favorite meals with one tap
+                <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Track your orders, verification tokens, and reorder past meals
                 </p>
               </div>
 
               {/* Order Tabs */}
-              <div className="flex items-center space-x-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-                {(['All', 'Preparing', 'Ready', 'Completed', 'Cancelled'] as const).map((tab) => (
+              <div className="flex flex-wrap items-center gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                {(['All', 'Booked', 'Arrived', 'Preparing', 'Ready', 'Completed', 'Cancelled'] as const).map((tab) => (
                   <button
                     key={tab}
                     onClick={() => setOrderFilter(tab)}
-                    className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                       orderFilter === tab
-                        ? 'bg-orange-600 text-white shadow-md shadow-orange-500/20'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                        ? 'bg-orange-700 dark:bg-orange-600 text-white'
+                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
                     }`}
                   >
                     {tab}
@@ -529,56 +513,60 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
 
               {/* Orders List */}
               {filteredOrders.length === 0 ? (
-                <div className="text-center py-16 bg-white dark:bg-[#131b2e] rounded-3xl border border-slate-200/80 dark:border-slate-800 p-8 space-y-3">
-                  <ClipboardList className="w-12 h-12 text-slate-400 mx-auto" />
-                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                <div className="text-center py-14 bg-white dark:bg-[#14161b] rounded-xl border border-zinc-200 dark:border-zinc-800 p-8 space-y-2">
+                  <ClipboardList className="w-10 h-10 text-zinc-400 mx-auto" />
+                  <h3 className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
                     No orders found
                   </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
                     No order history matching this filter.
                   </p>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-3">
                   {filteredOrders.map((ord) => (
                     <div
                       key={ord.id}
-                      className="p-5 rounded-3xl bg-white dark:bg-[#131b2e] border border-slate-200/80 dark:border-slate-800 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4"
+                      className="p-4 sm:p-5 rounded-xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 flex flex-col md:flex-row md:items-center justify-between gap-4"
                     >
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-3">
-                          <span className="text-sm font-black text-orange-600 dark:text-orange-400">
-                            #{ord.id}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold tabular-nums text-orange-700 dark:text-orange-400">
+                            {ord.shortCode || ord.id}
                           </span>
-                          <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full ${
-                            ord.status === OrderStatus.COMPLETED ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' :
-                            ord.status === OrderStatus.READY ? 'bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 animate-pulse' :
-                            ord.status === OrderStatus.PREPARING ? 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300' :
-                            'bg-slate-100 text-slate-700'
+                          <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${
+                            ord.status === OrderStatus.COLLECTED ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' :
+                            ord.status === OrderStatus.READY ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' :
+                            ord.status === OrderStatus.PREPARING ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' :
+                            ord.status === OrderStatus.CANCELLED || ord.status === OrderStatus.EXPIRED ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' :
+                            'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300'
                           }`}>
                             {ord.status}
                           </span>
+                          <span className="text-xs px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400">
+                            Payment: {ord.paymentStatus || 'NOT_INTEGRATED'}
+                          </span>
                         </div>
 
-                        <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                        <div className="text-xs text-zinc-700 dark:text-zinc-300">
                           {ord.items.map(i => `${i.quantity}x ${i.name}`).join(', ')}
                         </div>
 
-                        <div className="text-[11px] font-medium text-slate-400">
+                        <div className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                           {new Date(ord.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between md:justify-end gap-3 pt-3 md:pt-0 border-t md:border-t-0 border-slate-100 dark:border-slate-800">
+                      <div className="flex items-center justify-between md:justify-end gap-2.5 pt-3 md:pt-0 border-t md:border-t-0 border-zinc-200 dark:border-zinc-800">
                         <div className="text-right mr-2">
-                          <span className="text-[10px] font-bold text-slate-400 block uppercase">Total Amount</span>
-                          <span className="text-base font-black text-slate-900 dark:text-white">₹{ord.totalAmount}</span>
+                          <span className="text-xs text-zinc-500 block">Total</span>
+                          <span className="text-base font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">₹{ord.totalAmount}</span>
                         </div>
 
-                        {/* Quick Reorder Button */}
                         <button
+                          type="button"
                           onClick={() => handleReorder(ord)}
-                          className="px-3.5 py-2 rounded-xl bg-orange-600 text-white font-bold text-xs shadow-md shadow-orange-500/20 hover:bg-orange-500 flex items-center gap-1.5 cursor-pointer"
+                          className="px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 font-medium text-xs flex items-center gap-1.5 cursor-pointer"
                           title="Reorder exact items"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
@@ -586,10 +574,11 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
                         </button>
 
                         <button
+                          type="button"
                           onClick={() => setInspectOrder(ord)}
-                          className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold text-xs border border-slate-200 dark:border-slate-700 hover:bg-slate-200 cursor-pointer"
+                          className="px-3.5 py-2 rounded-lg bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-700 text-white font-medium text-xs transition-colors cursor-pointer"
                         >
-                          Details
+                          View Details
                         </button>
                       </div>
                     </div>
@@ -950,6 +939,7 @@ export const FacultyPortal: React.FC<FacultyPortalProps> = ({
       <OrderDetailsModal
         order={inspectOrder}
         onClose={() => setInspectOrder(null)}
+        onOrderUpdated={() => { if (onRefreshData) onRefreshData(); }}
         onReorder={handleReorder}
       />
 

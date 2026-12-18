@@ -1,73 +1,118 @@
-import { Request, Response, NextFunction } from 'express';
+import { Response, NextFunction } from 'express';
 import { OrderService } from '../services/orders/order.service';
-import { QrService } from '../services/qr/qr.service';
+import { AuthenticatedRequest } from '../middleware/auth.middleware';
 
 export class OrderController {
-  static async createOrder(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static listOrders(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
     try {
-      const { order, user } = req.body;
-      if (!order || !user) {
-        res.status(400).json({ error: 'Order and user payloads are required' });
-        return;
-      }
-      const result = await OrderService.processNewOrder(order, user);
-      res.json(result);
+      const orders = OrderService.listOrders(req.user!);
+      res.json({ orders });
     } catch (e) {
       next(e);
     }
   }
 
-  static async getReceipt(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static getOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
     try {
-      const orderId = req.params.id as string;
-      const pdfBuffer = await OrderService.getReceiptPdf(orderId);
-      if (!pdfBuffer) {
-        res.status(404).send(`
-          <html>
-            <body style="font-family: sans-serif; text-align: center; padding: 50px;">
-              <h1>Receipt Not Found or Expired</h1>
-              <p>Receipts are available for 24 hours after ordering.</p>
-            </body>
-          </html>
-        `);
-        return;
-      }
-      const shortOrderId = orderId.includes('-') ? orderId.split('-')[1] : orderId;
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `inline; filename=Receipt_${shortOrderId}.pdf`);
-      res.send(pdfBuffer);
+      const order = OrderService.getOrderById(String(req.params.id), req.user!);
+      res.json({ order });
     } catch (e) {
       next(e);
     }
   }
 
-  static async updateStatus(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static createOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
     try {
-      const { order, newStatus, user } = req.body;
-      if (!user || !user.email) {
-        res.status(400).json({ error: 'User email is required' });
-        return;
-      }
-      const result = await OrderService.updateOrderStatus(order, newStatus, user);
-      res.json(result);
+      const idempotencyKey =
+        (req.headers['idempotency-key'] as string | undefined) ||
+        req.body?.clientRequestId ||
+        req.body?.idempotencyKey;
+
+      const result = OrderService.createOrder(
+        req.user!,
+        {
+          items: req.body?.items,
+          pickupTimeSlot: req.body?.pickupTimeSlot,
+          pickupLocation: req.body?.pickupLocation,
+          paymentMethod: req.body?.paymentMethod,
+        },
+        idempotencyKey,
+        req.ip
+      );
+
+      res.status(result.replayed ? 200 : 201).json(result);
     } catch (e) {
       next(e);
     }
   }
 
-  static async verifyVoucher(req: Request, res: Response, next: NextFunction): Promise<void> {
+  static verifyArrival(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
     try {
-      const { qrToken } = req.body;
-      if (!qrToken) {
-        res.status(400).json({ error: 'qrToken is required' });
-        return;
-      }
-      const verification = QrService.verifyAndRedeemToken(qrToken);
-      if (!verification.isValid) {
-        res.status(400).json({ success: false, error: verification.error });
-        return;
-      }
-      res.json({ success: true, orderId: verification.orderId, message: 'Voucher verified and redeemed successfully!' });
+      const orderId = req.params.id ? String(req.params.id) : req.body?.orderId;
+      const { token, expectedVersion } = req.body || {};
+      const order = OrderService.verifyArrival(
+        { token, orderId, expectedVersion },
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static startPreparing(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.startPreparing(
+        String(req.params.id),
+        req.body?.expectedVersion,
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static markReady(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.markReady(
+        String(req.params.id),
+        req.body?.expectedVersion,
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static verifyCollection(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const orderId = req.params.id ? String(req.params.id) : req.body?.orderId;
+      const { token, expectedVersion } = req.body || {};
+      const order = OrderService.verifyCollection(
+        { token, orderId, expectedVersion },
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  static async cancelOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const order = await OrderService.cancelOrder(
+        String(req.params.id),
+        { reason: req.body?.reason, expectedVersion: req.body?.expectedVersion },
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
     } catch (e) {
       next(e);
     }

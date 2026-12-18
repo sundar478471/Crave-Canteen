@@ -42,6 +42,7 @@ firebase-applet-config.json
 receipts
 migrated_prompt_history
 buttons.txt
+database/*.db*
 
 # Editor & OS files
 .vscode/*
@@ -53,3 +54,6 @@ buttons.txt
 *.njsproj
 *.sln
 *.sw?
+
+.vercel
+.env*

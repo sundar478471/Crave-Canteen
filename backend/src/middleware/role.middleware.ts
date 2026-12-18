@@ -1,15 +1,18 @@
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from './auth.middleware';
-import { UserRole } from '../../../shared/types/index.js';
 
-export function requireRole(allowedRoles: UserRole[]) {
+export const STAFF_ROLES = ['STAFF', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'ADMIN', 'SUPER_ADMIN'];
+export const ADMIN_ROLES = ['ADMIN', 'SUPER_ADMIN', 'CANTEEN_MANAGER'];
+export const CUSTOMER_ROLES = ['STUDENT', 'FACULTY', 'CUSTOMER'];
+
+export function requireRole(allowedRoles: string[]) {
+  const allowed = new Set(allowedRoles.map((r) => r.toUpperCase()));
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    const userRole = req.user?.role;
-    if (!userRole || !allowedRoles.includes(userRole as UserRole)) {
-      res.status(403).json({ error: 'Forbidden' });
+    const userRole = req.user?.role?.toUpperCase();
+    if (!userRole || !allowed.has(userRole)) {
+      res.status(403).json({ error: 'Forbidden: insufficient permissions' });
       return;
     }
     next();
   };
 }
-

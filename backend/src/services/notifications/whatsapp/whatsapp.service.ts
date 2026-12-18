@@ -1,6 +1,11 @@
 export class WhatsappService {
-  static async sendWhatsappMessage(phoneNumber: string, message: string) {
-    console.log(`[System Notification] To: ${phoneNumber}, Message: ${message}`);
-    return { success: true, isMock: true, message: 'Notification sent successfully.', whatsappError: null as string | null };
+  static async sendWhatsappMessage(_phoneNumber: string, _message: string) {
+    return {
+      success: false,
+      integrationStatus: 'NOT_INTEGRATED' as const,
+      isMock: false,
+      message: 'WhatsApp notification provider is NOT_INTEGRATED. No message was delivered.',
+      whatsappError: 'NOT_INTEGRATED',
+    };
   }
 }

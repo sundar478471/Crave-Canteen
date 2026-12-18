@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { FoodItem } from '../../types';
 import { X, Star, Heart, Clock, CheckCircle2, Flame, Plus, Minus, ShoppingBag, Ban, AlertTriangle } from 'lucide-react';
 
@@ -18,6 +18,15 @@ export const FoodDetailsModal: React.FC<FoodDetailsModalProps> = ({
   onToggleFavorite
 }) => {
   const [quantity, setQuantity] = useState(1);
+
+  useEffect(() => {
+    if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [item, onClose]);
 
   if (!item) return null;
 

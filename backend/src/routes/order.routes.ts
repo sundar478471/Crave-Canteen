@@ -1,11 +1,24 @@
 import { Router } from 'express';
 import { OrderController } from '../controllers/order.controller';
+import { authMiddleware } from '../middleware/auth.middleware';
+import { csrfAndOriginMiddleware } from '../middleware/csrf.middleware';
+import { requireRole, STAFF_ROLES } from '../middleware/role.middleware';
 
 const router = Router();
 
+router.use(authMiddleware);
+router.use(csrfAndOriginMiddleware);
+
+router.get('/', OrderController.listOrders);
 router.post('/', OrderController.createOrder);
-router.get('/:id/receipt', OrderController.getReceipt);
-router.post('/status-update', OrderController.updateStatus);
-router.post('/verify-voucher', OrderController.verifyVoucher);
+router.post('/verify-arrival', requireRole(STAFF_ROLES), OrderController.verifyArrival);
+router.post('/verify-collection', requireRole(STAFF_ROLES), OrderController.verifyCollection);
+
+router.get('/:id', OrderController.getOrder);
+router.post('/:id/cancel', OrderController.cancelOrder);
+router.post('/:id/verify-arrival', requireRole(STAFF_ROLES), OrderController.verifyArrival);
+router.post('/:id/prepare', requireRole(STAFF_ROLES), OrderController.startPreparing);
+router.post('/:id/ready', requireRole(STAFF_ROLES), OrderController.markReady);
+router.post('/:id/verify-collection', requireRole(STAFF_ROLES), OrderController.verifyCollection);
 
 export default router;

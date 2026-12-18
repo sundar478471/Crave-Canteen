@@ -1,11 +1,17 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { FoodItem, Order, OrderStatus, User } from '../../types';
 import { 
   X, Trash2, Plus, Minus, CreditCard, Wallet, 
   CheckCircle2, AlertCircle, Loader2, ArrowRight, ShieldCheck, Tag, Clock
 } from 'lucide-react';
-import { api } from '../../services/api/apiClient';
-import { UpiPaymentModal } from '../payment/UpiPaymentModal';
+import { serverApi } from '../../services/api/serverApi';
+import {
+  executeRazorpayPaymentForOrder,
+  getPendingPaymentOrder,
+  PaymentFlowState,
+  pollOrderUntilConfirmed,
+  savePendingPaymentOrder,
+} from '../../utils/paymentFlow';
 
 interface CartDrawerProps {
   isOpen: boolean;
@@ -34,10 +40,59 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const [appliedDiscount, setAppliedDiscount] = useState(0);
   const [promoMessage, setPromoMessage] = useState<string | null>(null);
 
-  const [paymentMethod, setPaymentMethod] = useState<'WALLET' | 'UPI' | 'CASH'>('WALLET');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isUpiModalOpen, setIsUpiModalOpen] = useState(false);
+  const [paymentState, setPaymentState] = useState<PaymentFlowState>('IDLE');
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [paymentMode, setPaymentMode] = useState<'RAZORPAY' | 'COUNTER'>('COUNTER');
+  const [gatewayStatus, setGatewayStatus] = useState<{ status: string; message: string }>({
+    status: 'DISABLED',
+    message: 'Checking payment gateway status...',
+  });
+  const [idempotencyKey] = useState(() =>
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    serverApi
+      .getPaymentStatus()
+      .then((res) => {
+        setGatewayStatus({ status: res.status, message: res.message });
+        if (res.status === 'ACTIVE') setPaymentMode('RAZORPAY');
+      })
+      .catch(() => {
+        setGatewayStatus({ status: 'DISABLED', message: 'Unable to reach payment gateway status.' });
+      });
+
+    const pendingId = getPendingPaymentOrder();
+    if (pendingId) {
+      setActiveOrderId(pendingId);
+      setPaymentState('PROCESSING');
+      setStatusMessage('Resuming payment confirmation check...');
+      pollOrderUntilConfirmed(pendingId, { maxAttempts: 5, intervalMs: 2000 })
+        .then((res) => {
+          if (res.state === 'PAID') {
+            savePendingPaymentOrder(null);
+            setPaymentState('PAID');
+            onClearCart();
+            onWalletUpdated();
+            onClose();
+            onOrderSuccess(res.order as unknown as Order);
+          } else if (res.state === 'FAILED') {
+            setPaymentState('FAILED');
+            setErrorMessage('Previous payment attempt failed. You can retry payment for this order.');
+          }
+        })
+        .catch(() => {
+          savePendingPaymentOrder(null);
+          setPaymentState('IDLE');
+        });
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -45,8 +100,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const convenienceFee = 0;
   const totalAmount = Math.max(0, itemTotal - appliedDiscount + convenienceFee);
 
-  const walletBalance = currentUser?.walletBalance ?? 0;
-  const isWalletInsufficient = paymentMethod === 'WALLET' && walletBalance < totalAmount;
+  const isWalletInsufficient = false;
 
   const handleApplyPromo = (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,88 +149,69 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       }
     }
 
-    if (paymentMethod === 'WALLET' && walletBalance < totalAmount) {
-      setErrorMessage(`Insufficient Wallet Balance. Available: ₹${walletBalance.toFixed(2)}, Required: ₹${totalAmount}. Please top up or choose another payment method.`);
-      return false;
-    }
-
     return true;
   };
 
-  const processFinalOrderPlacement = async (
-    method: 'WALLET' | 'UPI' | 'CASH',
-    transactionId?: string
-  ) => {
+  const handleCheckout = async () => {
+    if (isSubmitting) return;
+    if (!activeOrderId && !validateCartBeforePayment()) return;
     if (!currentUser) return;
+
     setIsSubmitting(true);
     setErrorMessage(null);
+    setStatusMessage(null);
 
     try {
-      const clientReqId = `req-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-      const isCash = method === 'CASH';
+      let targetOrderId = activeOrderId;
+      let createdOrderObj: Order | null = null;
 
-      const newOrderData = {
-        userId: currentUser.id,
-        userName: currentUser.name,
-        userEmail: currentUser.email,
-        userPhone: currentUser.phoneNumber,
-        items: cart.map(i => ({
-          foodId: i.food.id,
-          quantity: i.quantity,
-          name: i.food.name,
-          price: i.food.price
-        })),
-        totalAmount,
-        discountApplied: appliedDiscount,
-        couponCode: appliedDiscount > 0 ? promoCode.trim().toUpperCase() : undefined,
-        status: isCash ? OrderStatus.PENDING_PAYMENT : OrderStatus.ACCEPTED,
-        paymentStatus: isCash ? ('PENDING' as const) : ('PAID' as const),
-        createdAt: Date.now(),
-        estimatedFinishTime: Date.now() + (15 * 60 * 1000),
-        pickupLocation: 'Main Campus Kitchen Counter 1',
-        paymentMethod: method,
-        clientRequestId: clientReqId
-      };
-
-      const createdOrder = await api.createOrder(newOrderData as any);
-
-      if (method === 'WALLET') {
-        const newBalance = Math.max(0, walletBalance - totalAmount);
-        await api.updateUser(currentUser.id, { walletBalance: newBalance });
-        onWalletUpdated();
+      if (!targetOrderId) {
+        const items = cart.map((i) => ({ foodId: i.food.id, quantity: i.quantity }));
+        const { order } = await serverApi.createOrder(
+          items,
+          idempotencyKey,
+          undefined,
+          paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE' ? 'RAZORPAY' : 'COUNTER'
+        );
+        targetOrderId = order.id;
+        setActiveOrderId(order.id);
+        createdOrderObj = order as unknown as Order;
       }
 
-      onClearCart();
-      onClose();
-      onOrderSuccess(createdOrder);
+      if (paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE') {
+        const outcome = await executeRazorpayPaymentForOrder(targetOrderId, (st, msg) => {
+          setPaymentState(st);
+          if (msg) setStatusMessage(msg);
+        });
 
+        if (outcome.state === 'PAID' && outcome.order) {
+          onClearCart();
+          onWalletUpdated();
+          setActiveOrderId(null);
+          onClose();
+          onOrderSuccess(outcome.order as unknown as Order);
+        } else if (outcome.state === 'FAILED' || outcome.state === 'CANCELLED') {
+          setErrorMessage(outcome.message || 'Payment not completed. You can retry without duplicating your order.');
+        } else if (outcome.state === 'PROCESSING') {
+          setStatusMessage(outcome.message || 'Awaiting server webhook confirmation.');
+        }
+        return;
+      }
+
+      if (createdOrderObj) {
+        onClearCart();
+        onWalletUpdated();
+        setActiveOrderId(null);
+        onClose();
+        onOrderSuccess(createdOrderObj);
+      }
     } catch (err: any) {
-      console.error("Order creation error:", err);
-      setErrorMessage(err?.message || "Failed to place order. Please try again.");
+      console.error('Order / Payment error:', err);
+      setPaymentState('FAILED');
+      setErrorMessage(err?.message || 'Failed to place order. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
-  };
-
-  const handleCheckout = async () => {
-    if (!validateCartBeforePayment()) return;
-
-    if (paymentMethod === 'UPI') {
-      setIsUpiModalOpen(true);
-      return;
-    }
-
-    await processFinalOrderPlacement(paymentMethod);
-  };
-
-  const handleUpiSuccess = async (transactionId: string) => {
-    setIsUpiModalOpen(false);
-    await processFinalOrderPlacement('UPI', transactionId);
-  };
-
-  const handleUpiFailure = (reason: string) => {
-    setIsUpiModalOpen(false);
-    setErrorMessage(`Payment Failed: ${reason}. No order has been sent to the kitchen. Cart items retained.`);
   };
 
   return (
@@ -317,71 +352,32 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   )}
                 </form>
 
-                {/* Payment Method Selector */}
-                <div className="space-y-2.5">
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                    Select Payment Method
-                  </label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    
-                    {/* Canteen Wallet Option */}
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('WALLET')}
-                      className={`p-2.5 rounded-xl border text-left transition-all ${
-                        paymentMethod === 'WALLET'
-                          ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1 mb-0.5">
-                        <Wallet className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
-                        <span className="text-[11px] font-extrabold">Wallet</span>
-                      </div>
-                      <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                        ₹{walletBalance.toFixed(2)}
-                      </span>
-                    </button>
-
-                    {/* UPI Option */}
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('UPI')}
-                      className={`p-2.5 rounded-xl border text-left transition-all ${
-                        paymentMethod === 'UPI'
-                          ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1 mb-0.5">
-                        <CreditCard className="w-3.5 h-3.5 text-blue-500" />
-                        <span className="text-[11px] font-extrabold">UPI App</span>
-                      </div>
-                      <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                        GPay / PhonePe
-                      </span>
-                    </button>
-
-                    {/* Cash Option */}
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('CASH')}
-                      className={`p-2.5 rounded-xl border text-left transition-all ${
-                        paymentMethod === 'CASH'
-                          ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold'
-                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1 mb-0.5">
-                        <Clock className="w-3.5 h-3.5 text-emerald-500" />
-                        <span className="text-[11px] font-extrabold">Pay Cash</span>
-                      </div>
-                      <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                        At Counter
-                      </span>
-                    </button>
-
+                {/* Payment Gateway Status */}
+                <div className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-2">
+                  <div className="font-extrabold flex items-center justify-between">
+                    <span>Razorpay Checkout</span>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-black ${gatewayStatus.status === 'ACTIVE' ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/20 text-amber-800 dark:text-amber-300'}`}>
+                      {gatewayStatus.status}
+                    </span>
                   </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={gatewayStatus.status !== 'ACTIVE'}
+                      onClick={() => setPaymentMode('RAZORPAY')}
+                      className={`py-2 px-2.5 rounded-lg border text-[11px] font-bold disabled:opacity-50 ${paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE' ? 'border-purple-600 bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300' : 'border-slate-300 dark:border-slate-700'}`}
+                    >
+                      Pay via Razorpay
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMode('COUNTER')}
+                      className={`py-2 px-2.5 rounded-lg border text-[11px] font-bold ${paymentMode === 'COUNTER' || gatewayStatus.status !== 'ACTIVE' ? 'border-orange-500 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300' : 'border-slate-300 dark:border-slate-700'}`}
+                    >
+                      Pay at Counter
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">{gatewayStatus.message}</p>
                 </div>
 
                 {/* Price Breakdown Card */}
@@ -427,7 +423,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 ) : (
                   <>
                     <span>
-                      {paymentMethod === 'CASH' ? 'Place Order & Pay at Counter' : 'Proceed to Payment'}
+                      {activeOrderId && (paymentState === 'FAILED' || paymentState === 'CANCELLED')
+                        ? 'Retry Razorpay Payment'
+                        : paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
+                        ? 'Pay with Razorpay & Reserve Stock'
+                        : 'Place Order & Reserve Stock'}
                     </span>
                     <div className="flex items-center gap-1">
                       <span>₹{totalAmount}</span>
@@ -442,13 +442,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         </div>
       </div>
 
-      <UpiPaymentModal
-        isOpen={isUpiModalOpen}
-        onClose={() => setIsUpiModalOpen(false)}
-        totalAmount={totalAmount}
-        onPaymentSuccess={handleUpiSuccess}
-        onPaymentFailure={handleUpiFailure}
-      />
     </div>
   );
 };

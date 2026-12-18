@@ -1,11 +1,17 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { FoodItem, Order, OrderStatus, User } from '../../types';
 import { 
   ShoppingBag, Trash2, Plus, Minus, CreditCard, Wallet, 
   CheckCircle2, AlertCircle, Loader2, ArrowRight, Tag, Utensils, ShieldCheck, ArrowLeft, Clock
 } from 'lucide-react';
-import { api } from '../../services/api/apiClient';
-import { UpiPaymentModal } from '../payment/UpiPaymentModal';
+import { serverApi } from '../../services/api/serverApi';
+import {
+  executeRazorpayPaymentForOrder,
+  getPendingPaymentOrder,
+  PaymentFlowState,
+  pollOrderUntilConfirmed,
+  savePendingPaymentOrder,
+} from '../../utils/paymentFlow';
 
 interface CartViewProps {
   cart: { food: FoodItem; quantity: number }[];
@@ -32,17 +38,66 @@ export const CartView: React.FC<CartViewProps> = ({
   const [appliedDiscount, setAppliedDiscount] = useState(0);
   const [promoMessage, setPromoMessage] = useState<string | null>(null);
 
-  const [paymentMethod, setPaymentMethod] = useState<'WALLET' | 'UPI' | 'CASH'>('WALLET');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isUpiModalOpen, setIsUpiModalOpen] = useState(false);
+  const [paymentState, setPaymentState] = useState<PaymentFlowState>('IDLE');
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const [paymentMode, setPaymentMode] = useState<'RAZORPAY' | 'COUNTER'>('COUNTER');
+  const [gatewayStatus, setGatewayStatus] = useState<{ status: string; message: string }>({
+    status: 'DISABLED',
+    message: 'Checking payment gateway status...',
+  });
+  const [idempotencyKey] = useState(() =>
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `idem-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  );
+
+  useEffect(() => {
+    serverApi
+      .getPaymentStatus()
+      .then((res) => {
+        setGatewayStatus({ status: res.status, message: res.message });
+        if (res.status === 'ACTIVE') setPaymentMode('RAZORPAY');
+      })
+      .catch(() => {
+        setGatewayStatus({ status: 'DISABLED', message: 'Unable to reach payment gateway status.' });
+      });
+
+    const pendingId = getPendingPaymentOrder();
+    if (pendingId) {
+      setActiveOrderId(pendingId);
+      setPaymentState('PROCESSING');
+      setStatusMessage('Resuming payment confirmation check...');
+      pollOrderUntilConfirmed(pendingId, { maxAttempts: 5, intervalMs: 2000 })
+        .then((res) => {
+          if (res.state === 'PAID') {
+            savePendingPaymentOrder(null);
+            setPaymentState('PAID');
+            onClearCart();
+            onWalletUpdated();
+            onOrderSuccess(res.order as unknown as Order);
+          } else if (res.state === 'FAILED') {
+            setPaymentState('FAILED');
+            setErrorMessage('Previous payment attempt failed. You can retry payment for this order.');
+          } else {
+            setPaymentState('PROCESSING');
+            setStatusMessage('Awaiting server webhook confirmation for your pending order.');
+          }
+        })
+        .catch(() => {
+          savePendingPaymentOrder(null);
+          setPaymentState('IDLE');
+        });
+    }
+  }, []);
 
   const itemTotal = cart.reduce((sum, item) => sum + item.food.price * item.quantity, 0);
   const convenienceFee = 0;
   const totalAmount = Math.max(0, itemTotal - appliedDiscount + convenienceFee);
 
-  const walletBalance = currentUser?.walletBalance ?? 0;
-  const isWalletInsufficient = paymentMethod === 'WALLET' && walletBalance < totalAmount;
+  const isWalletInsufficient = false;
   const isFaculty = currentUser?.role === 'FACULTY';
 
   const handleApplyPromo = (e: React.FormEvent) => {
@@ -93,87 +148,93 @@ export const CartView: React.FC<CartViewProps> = ({
       }
     }
 
-    if (paymentMethod === 'WALLET' && walletBalance < totalAmount) {
-      setErrorMessage(`Insufficient Wallet Balance. Available: ₹${walletBalance.toFixed(2)}, Required: ₹${totalAmount}. Please top up wallet or choose another payment method.`);
-      return false;
-    }
-
     return true;
   };
 
-  const processFinalOrderPlacement = async (
-    method: 'WALLET' | 'UPI' | 'CASH',
-    transactionId?: string
-  ) => {
+  const handleCheckout = async () => {
+    if (isSubmitting) return;
+    if (!activeOrderId && !validateCartBeforePayment()) return;
     if (!currentUser) return;
+
     setIsSubmitting(true);
     setErrorMessage(null);
+    setStatusMessage(null);
 
     try {
-      const clientReqId = `req-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-      const isCash = method === 'CASH';
+      let targetOrderId = activeOrderId;
+      let createdOrderObj: Order | null = null;
 
-      const newOrderData = {
-        userId: currentUser.id,
-        userName: currentUser.name,
-        userEmail: currentUser.email,
-        userPhone: currentUser.phoneNumber,
-        items: cart.map(i => ({
-          foodId: i.food.id,
-          quantity: i.quantity,
-          name: i.food.name,
-          price: i.food.price
-        })),
-        totalAmount,
-        discountApplied: appliedDiscount,
-        couponCode: appliedDiscount > 0 ? promoCode.trim().toUpperCase() : undefined,
-        status: isCash ? OrderStatus.PENDING_PAYMENT : OrderStatus.ACCEPTED,
-        paymentStatus: isCash ? ('PENDING' as const) : ('PAID' as const),
-        createdAt: Date.now(),
-        estimatedFinishTime: Date.now() + (15 * 60 * 1000),
-        pickupLocation: isFaculty ? 'Faculty Lounge Express Counter' : 'Main Campus Kitchen Counter 1',
-        paymentMethod: method,
-        clientRequestId: clientReqId
-      };
-
-      const createdOrder = await api.createOrder(newOrderData as any);
-
-      if (method === 'WALLET') {
-        const newBalance = Math.max(0, walletBalance - totalAmount);
-        await api.updateUser(currentUser.id, { walletBalance: newBalance });
-        onWalletUpdated();
+      if (!targetOrderId) {
+        const items = cart.map((i) => ({ foodId: i.food.id, quantity: i.quantity }));
+        const { order } = await serverApi.createOrder(
+          items,
+          idempotencyKey,
+          undefined,
+          paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE' ? 'RAZORPAY' : 'COUNTER'
+        );
+        targetOrderId = order.id;
+        setActiveOrderId(order.id);
+        createdOrderObj = order as unknown as Order;
       }
 
-      onClearCart();
-      onOrderSuccess(createdOrder);
+      if (paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE') {
+        const outcome = await executeRazorpayPaymentForOrder(targetOrderId, (st, msg) => {
+          setPaymentState(st);
+          if (msg) setStatusMessage(msg);
+        });
 
+        if (outcome.state === 'PAID' && outcome.order) {
+          onClearCart();
+          onWalletUpdated();
+          setActiveOrderId(null);
+          onOrderSuccess(outcome.order as unknown as Order);
+        } else if (outcome.state === 'FAILED' || outcome.state === 'CANCELLED') {
+          setErrorMessage(outcome.message || 'Payment not completed. You can retry payment without duplicating your order.');
+        } else if (outcome.state === 'PROCESSING') {
+          setStatusMessage(outcome.message || 'Awaiting server webhook confirmation.');
+        }
+        return;
+      }
+
+      if (createdOrderObj) {
+        onClearCart();
+        onWalletUpdated();
+        setActiveOrderId(null);
+        onOrderSuccess(createdOrderObj);
+      }
     } catch (err: any) {
-      console.error("Order creation error:", err);
-      setErrorMessage(err?.message || "Failed to place order. Please try again.");
+      console.error('Order / Payment error:', err);
+      setPaymentState('FAILED');
+      setErrorMessage(err?.message || 'Failed to complete order. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleCheckout = async () => {
-    if (!validateCartBeforePayment()) return;
-
-    if (paymentMethod === 'UPI') {
-      setIsUpiModalOpen(true);
-      return;
+  const handleCheckPendingStatus = async () => {
+    if (!activeOrderId || isSubmitting) return;
+    setIsSubmitting(true);
+    setErrorMessage(null);
+    try {
+      const polled = await pollOrderUntilConfirmed(activeOrderId, { maxAttempts: 3, intervalMs: 1500 });
+      if (polled.state === 'PAID') {
+        savePendingPaymentOrder(null);
+        setPaymentState('PAID');
+        onClearCart();
+        onWalletUpdated();
+        setActiveOrderId(null);
+        onOrderSuccess(polled.order as unknown as Order);
+      } else if (polled.state === 'FAILED') {
+        setPaymentState('FAILED');
+        setErrorMessage('Payment failed on server. You can retry payment for this order.');
+      } else {
+        setStatusMessage('Payment is still PENDING webhook confirmation from Razorpay.');
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Could not check payment status.');
+    } finally {
+      setIsSubmitting(false);
     }
-
-    await processFinalOrderPlacement(paymentMethod);
-  };
-
-  const handleUpiSuccess = async (transactionId: string) => {
-    setIsUpiModalOpen(false);
-    await processFinalOrderPlacement('UPI', transactionId);
-  };
-
-  const handleUpiFailure = (reason: string) => {
-    setIsUpiModalOpen(false);
-    setErrorMessage(`Payment Failed: ${reason}. No order has been sent to the kitchen. Your cart items remain intact.`);
   };
 
   const totalItemCount = cart.reduce((a, b) => a + b.quantity, 0);
@@ -212,6 +273,25 @@ export const CartView: React.FC<CartViewProps> = ({
           </button>
         )}
       </div>
+
+      {statusMessage && paymentState === 'PROCESSING' && (
+        <div className="p-4 rounded-xl bg-orange-500/10 border border-orange-500/30 text-orange-800 dark:text-orange-300 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            <span>{statusMessage}</span>
+          </div>
+          {activeOrderId && (
+            <button
+              type="button"
+              onClick={handleCheckPendingStatus}
+              disabled={isSubmitting}
+              className="px-3 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 text-white text-xs font-medium shrink-0"
+            >
+              Check Payment Status
+            </button>
+          )}
+        </div>
+      )}
 
       {errorMessage && (
         <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold flex items-center gap-3">
@@ -384,82 +464,61 @@ export const CartView: React.FC<CartViewProps> = ({
               </form>
             </div>
 
-            {/* Payment Method Selector */}
+            {/* Payment Gateway Status & Selection */}
             <div className="p-5 rounded-3xl bg-white dark:bg-[#0f172a] border border-slate-200/80 dark:border-slate-800 shadow-sm space-y-3">
-              <label className="block text-xs font-extrabold text-slate-900 dark:text-white">
-                Choose Payment Method
-              </label>
-
-              <div className="grid grid-cols-3 gap-2">
-                {/* Wallet Button */}
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('WALLET')}
-                  className={`p-3 rounded-2xl border text-left transition-all ${
-                    paymentMethod === 'WALLET'
-                      ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold ring-2 ring-orange-500/20'
-                      : 'border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-extrabold text-slate-900 dark:text-white uppercase tracking-wider">
+                  Payment Method
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                    gatewayStatus.status === 'ACTIVE'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
                   }`}
                 >
-                  <div className="flex items-center gap-1.5 mb-1">
-                    <Wallet className="w-4 h-4 text-orange-600 dark:text-orange-400" />
-                    <span className="text-xs font-extrabold">Wallet</span>
+                  Razorpay: {gatewayStatus.status}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={gatewayStatus.status !== 'ACTIVE'}
+                  onClick={() => setPaymentMode('RAZORPAY')}
+                  className={`p-3 rounded-2xl border text-left transition-all disabled:opacity-50 ${
+                    paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
+                      ? 'border-orange-700 bg-orange-50 dark:bg-orange-950/30 text-orange-800 dark:text-orange-300'
+                      : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-extrabold text-xs">
+                    <CreditCard className="w-4 h-4" />
+                    <span>Razorpay</span>
                   </div>
-                  <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                    ₹{walletBalance.toFixed(2)}
-                  </span>
+                  <span className="text-[10px] block mt-0.5 opacity-80">UPI QR / ID / Number · Card</span>
                 </button>
 
-                {/* UPI Button */}
                 <button
                   type="button"
-                  onClick={() => setPaymentMethod('UPI')}
+                  onClick={() => setPaymentMode('COUNTER')}
                   className={`p-3 rounded-2xl border text-left transition-all ${
-                    paymentMethod === 'UPI'
-                      ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold ring-2 ring-orange-500/20'
-                      : 'border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                    paymentMode === 'COUNTER' || gatewayStatus.status !== 'ACTIVE'
+                      ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/30 text-orange-700 dark:text-orange-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                   }`}
                 >
-                  <div className="flex items-center gap-1.5 mb-1">
-                    <CreditCard className="w-4 h-4 text-blue-500" />
-                    <span className="text-xs font-extrabold">UPI App</span>
+                  <div className="flex items-center gap-1.5 font-extrabold text-xs">
+                    <Clock className="w-4 h-4" />
+                    <span>Pay at Counter</span>
                   </div>
-                  <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                    GPay / PhonePe
-                  </span>
-                </button>
-
-                {/* Cash at Counter */}
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('CASH')}
-                  className={`p-3 rounded-2xl border text-left transition-all ${
-                    paymentMethod === 'CASH'
-                      ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 font-bold ring-2 ring-orange-500/20'
-                      : 'border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 mb-1">
-                    <Clock className="w-4 h-4 text-emerald-500" />
-                    <span className="text-xs font-extrabold">Pay Cash</span>
-                  </div>
-                  <span className="text-[10px] font-bold block text-slate-500 dark:text-slate-400">
-                    At Counter
-                  </span>
+                  <span className="text-[10px] block mt-0.5 opacity-80">Reserve stock now</span>
                 </button>
               </div>
 
-              {isWalletInsufficient && (
-                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-400 text-[11px] font-bold">
-                  ⚠️ Your wallet balance (₹{walletBalance.toFixed(2)}) is lower than order total (₹{totalAmount}). Top up or choose another payment method.
-                </div>
-              )}
-
-              {paymentMethod === 'CASH' && (
-                <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-blue-700 dark:text-blue-300 text-[11px] font-medium">
-                  ℹ️ Order status will be <strong>Awaiting Counter Cash Payment</strong>. Food enters the kitchen list only after you pay cash at the POS counter!
-                </div>
-              )}
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {gatewayStatus.message}
+              </p>
             </div>
 
             {/* Price Summary Card */}
@@ -501,7 +560,7 @@ export const CartView: React.FC<CartViewProps> = ({
               <button
                 onClick={handleCheckout}
                 disabled={isSubmitting || isWalletInsufficient}
-                className="w-full mt-3 py-4 px-6 rounded-2xl bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 active:scale-[0.99] text-white font-black text-sm shadow-xl shadow-orange-500/25 flex items-center justify-between transition-all disabled:opacity-50 cursor-pointer"
+                className="w-full mt-3 py-3 px-5 rounded-lg bg-orange-700 hover:bg-orange-800 dark:bg-orange-600 dark:hover:bg-orange-700 text-white font-medium text-sm flex items-center justify-between transition-colors disabled:opacity-50 cursor-pointer"
               >
                 {isSubmitting ? (
                   <div className="flex items-center justify-center gap-2 mx-auto">
@@ -511,7 +570,11 @@ export const CartView: React.FC<CartViewProps> = ({
                 ) : (
                   <>
                     <span>
-                      {paymentMethod === 'CASH' ? 'Place Order & Pay at Counter' : 'Pay & Submit Order'}
+                      {activeOrderId && (paymentState === 'FAILED' || paymentState === 'CANCELLED')
+                        ? 'Retry Razorpay Payment'
+                        : paymentMode === 'RAZORPAY' && gatewayStatus.status === 'ACTIVE'
+                        ? 'Pay with Razorpay & Reserve Stock'
+                        : 'Place Order & Reserve Stock'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       <span>₹{totalAmount}</span>
@@ -526,15 +589,6 @@ export const CartView: React.FC<CartViewProps> = ({
 
         </div>
       )}
-
-      {/* UPI Interactive Payment Modal */}
-      <UpiPaymentModal
-        isOpen={isUpiModalOpen}
-        onClose={() => setIsUpiModalOpen(false)}
-        totalAmount={totalAmount}
-        onPaymentSuccess={handleUpiSuccess}
-        onPaymentFailure={handleUpiFailure}
-      />
 
     </div>
   );

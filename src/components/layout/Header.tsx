@@ -33,32 +33,28 @@ export const Header: React.FC<HeaderProps> = ({
   const formattedBalance = (currentUser?.walletBalance ?? 0).toFixed(2);
 
   return (
-    <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#0f172a]/90 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800 px-4 sm:px-6 py-3 transition-colors duration-200">
+    <header className="sticky top-0 z-30 bg-white dark:bg-[#14161b] border-b border-zinc-200 dark:border-zinc-800 px-4 sm:px-6 py-3">
       <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 sm:gap-4">
         
         {/* Left: Mobile Sidebar Trigger + Logo / Page Title */}
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={onOpenSidebar}
-            className="lg:hidden p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
             aria-label="Open Menu"
           >
             <Menu className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center space-x-2">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-orange-500 to-amber-600 flex lg:hidden items-center justify-center text-white shadow-xs">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-orange-700 dark:bg-orange-600 flex lg:hidden items-center justify-center text-white">
               <Utensils className="w-4 h-4" />
             </div>
             <div>
-              <h1 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white capitalize flex items-center gap-2">
+              <h1 className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-100 capitalize flex items-center gap-2">
                 <span>{activeTab === 'home' ? 'Dashboard' : activeTab.replace('-', ' ')}</span>
-                <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
-                  isFaculty 
-                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30' 
-                    : 'bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-500/30'
-                }`}>
+                <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700">
                   {isFaculty ? 'Faculty' : 'Student'}
                 </span>
               </h1>
@@ -69,13 +65,13 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Center: Search Bar */}
         <div className="hidden md:flex flex-1 max-w-md mx-4">
           <div className="relative w-full">
-            <Search className="w-4 h-4 absolute left-3.5 top-2.5 text-slate-400" />
+            <Search className="w-4 h-4 absolute left-3 top-2.5 text-zinc-400" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search for food, cuisine or category..."
-              className="w-full pl-9 pr-4 py-2 text-xs font-medium rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-transparent focus:border-orange-500/40 focus:bg-white dark:focus:bg-slate-800 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none transition-all"
+              placeholder="Search menu items..."
+              className="w-full pl-9 pr-4 py-1.5 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 focus:border-orange-600 focus:bg-white dark:focus:bg-zinc-900 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none transition-colors"
             />
           </div>
         </div>

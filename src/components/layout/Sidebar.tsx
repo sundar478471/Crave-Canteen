@@ -60,29 +60,28 @@ const Sidebar: React.FC<SidebarProps> = ({
     <>
       {/* Backdrop for Mobile */}
       {isOpen && (
-        <div 
-          className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-40 lg:hidden transition-opacity duration-300"
+        <div
+          className="fixed inset-0 bg-zinc-950/50 z-40 lg:hidden transition-opacity duration-150"
           onClick={onClose}
         />
       )}
 
       <aside className={`
-        fixed lg:sticky top-0 left-0 h-screen bg-white dark:bg-[#0f172a] border-r border-slate-200/80 dark:border-slate-800 flex flex-col shrink-0 z-50 transition-all duration-300 ease-in-out
-        ${isOpen ? 'translate-x-0 w-72' : '-translate-x-full lg:translate-x-0 w-72'}
+        fixed lg:sticky top-0 left-0 h-screen bg-white dark:bg-[#14161b] border-r border-zinc-200 dark:border-zinc-800 flex flex-col shrink-0 z-50 transition-transform duration-200 ease-out
+        ${isOpen ? 'translate-x-0 w-64' : '-translate-x-full lg:translate-x-0 w-64'}
       `}>
         {/* Brand Header */}
-        <div className="p-5 flex items-center justify-between shrink-0 border-b border-slate-100 dark:border-slate-800/80">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-orange-500 to-amber-600 flex items-center justify-center text-white shadow-md shadow-orange-500/20 shrink-0">
-              <Utensils className="w-5 h-5" />
+        <div className="px-4 py-4 flex items-center justify-between shrink-0 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-orange-700 dark:bg-orange-600 flex items-center justify-center text-white shrink-0">
+              <Utensils className="w-4 h-4" />
             </div>
             <div>
-              <h2 className="text-lg font-black tracking-tight text-slate-900 dark:text-white flex items-center">
-                <span>Crave</span>
-                <span className="text-orange-600 dark:text-orange-500">Canteen</span>
+              <h2 className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+                CraveCanteen
               </h2>
-              <p className="text-[9px] font-extrabold uppercase tracking-widest text-slate-500 dark:text-slate-400">
-                {isFaculty ? 'GOOD FOOD • BRIGHTER MINDS' : 'GOOD FOOD • BRIGHTER DAYS'}
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                {isFaculty ? 'Faculty Dining' : 'Campus Dining'}
               </p>
             </div>
           </div>

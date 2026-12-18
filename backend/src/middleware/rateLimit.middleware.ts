@@ -1,26 +1,45 @@
 import { Request, Response, NextFunction } from 'express';
 
-const requestsMap = new Map<string, { count: number; resetTime: number }>();
-const WINDOW_MS = 60 * 1000; 
-const MAX_REQUESTS = 100; 
-
-export function rateLimiter(req: Request, res: Response, next: NextFunction) {
-  if (!req.path.startsWith('/api')) {
-    return next();
-  }
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  const record = requestsMap.get(ip);
-
-  if (!record || now > record.resetTime) {
-    requestsMap.set(ip, { count: 1, resetTime: now + WINDOW_MS });
-    return next();
-  }
-
-  record.count += 1;
-  if (record.count > MAX_REQUESTS) {
-    return res.status(429).json({ error: 'Too many requests. Please try again later.' });
-  }
-
-  next();
+interface RateBucket {
+  count: number;
+  resetTime: number;
 }
+
+export function createRateLimiter(options: { windowMs: number; max: number; message?: string }) {
+  const buckets = new Map<string, RateBucket>();
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (process.env.DISABLE_RATE_LIMIT === 'true') {
+      next();
+      return;
+    }
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const record = buckets.get(ip);
+
+    if (!record || now > record.resetTime) {
+      buckets.set(ip, { count: 1, resetTime: now + options.windowMs });
+      next();
+      return;
+    }
+
+    record.count += 1;
+    if (record.count > options.max) {
+      res.status(429).json({ error: options.message || 'Too many requests. Please try again later.' });
+      return;
+    }
+
+    next();
+  };
+}
+
+export const rateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 300,
+});
+
+export const authRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 25,
+  message: 'Too many authentication attempts. Please wait a minute and try again.',
+});

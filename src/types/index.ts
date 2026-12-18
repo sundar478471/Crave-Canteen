@@ -4,6 +4,7 @@ export enum OrderStatus {
   PAID = 'Paid',
   PEND_BOOKED = 'Booked',
   BOOKED = 'Booked',
+  ARRIVED = 'Arrived',
   ACCEPTED = 'Accepted',
   PREPARING = 'Preparing',
   READY = 'Ready',
@@ -281,8 +282,32 @@ export interface Order {
   estimatedFinishTime: number;
   pickupTimeSlot?: string;
   pickupLocation?: string;
-  paymentMethod?: 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET';
-  paymentStatus?: 'PENDING' | 'PAID' | 'FAILED' | 'REFUNDED';
+  paymentMethod?: 'GPAY' | 'PAYTM' | 'PHONEPE' | 'AMAZONPAY' | 'CARD' | 'NB' | 'CASH' | 'WALLET' | 'RAZORPAY' | 'NOT_INTEGRATED';
+  paymentStatus?: 'PENDING' | 'PAID' | 'FAILED' | 'REFUNDED' | 'NOT_INTEGRATED';
+  paymentProviderRef?: string | null;
+  razorpayOrderId?: string | null;
+  razorpayPaymentId?: string | null;
+  refundId?: string | null;
+  shortCode?: string;
+  version?: number;
+  arrivedAt?: number | null;
+  preparingAt?: number | null;
+  readyAt?: number | null;
+  collectedAt?: number | null;
+  cancelledAt?: number | null;
+  expiredAt?: number | null;
+  expiresAt?: number;
+  arrivalToken?: { token: string; expiresAt: number; usedAt: number | null } | null;
+  collectionToken?: { token: string; expiresAt: number; usedAt: number | null } | null;
+  events?: Array<{
+    id: string;
+    fromStatus: string | null;
+    toStatus: string;
+    actorId: string | null;
+    actorRole: string | null;
+    note: string | null;
+    createdAt: number;
+  }>;
   clientRequestId?: string;
   cancellationReason?: string;
   refundStatus?: 'NONE' | 'PENDING' | 'PROCESSED';
