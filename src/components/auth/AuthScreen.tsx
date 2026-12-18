@@ -105,7 +105,7 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin }) => {
       return;
     }
     if (password !== confirmPassword) {
-      setError('Passwords do not match.');
+      setError('Passwords not matching.');
       return;
     }
 
@@ -391,9 +391,26 @@ const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin }) => {
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
-                    className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-purple-500 text-sm"
+                    aria-invalid={confirmPassword.length > 0 && password !== confirmPassword}
+                    className={`w-full pl-10 pr-4 py-2.5 rounded-xl border bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 text-sm ${
+                      confirmPassword.length > 0 && password !== confirmPassword
+                        ? 'border-rose-500 focus:ring-rose-500'
+                        : confirmPassword.length > 0 && password === confirmPassword
+                        ? 'border-emerald-500 focus:ring-emerald-500'
+                        : 'border-slate-300 dark:border-slate-700 focus:ring-purple-500'
+                    }`}
                   />
                 </div>
+                {confirmPassword.length > 0 && password !== confirmPassword && (
+                  <p className="mt-1 text-xs font-medium text-rose-600 dark:text-rose-400" role="alert">
+                    Passwords not matching
+                  </p>
+                )}
+                {confirmPassword.length > 0 && password === confirmPassword && (
+                  <p className="mt-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                    Passwords match
+                  </p>
+                )}
               </div>
             )}
 

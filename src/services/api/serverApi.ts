@@ -203,7 +203,7 @@ export const serverApi = {
     return data.item;
   },
 
-  async updateFoodItem(id: string, payload: Partial<FoodItem>): Promise<FoodItem> {
+  async updateFoodItem(id: string, payload: Partial<FoodItem> & { imageUrl?: string }): Promise<FoodItem> {
     const data = await apiRequest<{ item: FoodItem }>(`/api/menu/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

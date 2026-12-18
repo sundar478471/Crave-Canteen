@@ -1641,6 +1641,36 @@ export default {
         return jsonResponse({ item: mapFood(created!) }, 201);
       }
 
+      const menuUpdateMatch = pathname.match(/^\/api\/menu\/([^/]+)$/);
+      if (menuUpdateMatch && (request.method === 'PUT' || request.method === 'PATCH') && menuUpdateMatch[1] !== 'categories') {
+        if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const fid = decodeURIComponent(menuUpdateMatch[1]);
+        const existing = await db.prepare('SELECT * FROM food_items WHERE id = ?').bind(fid).first<Record<string, unknown>>();
+        if (!existing) return jsonResponse({ error: 'Food item not found' }, 404);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const name = body.name !== undefined ? String(body.name).trim() : String(existing.name);
+        const price = body.price !== undefined ? Number(body.price) : Number(existing.price);
+        if (!name || !Number.isFinite(price) || price < 0) {
+          return jsonResponse({ error: 'Valid name and price required' }, 400);
+        }
+        const category = body.category !== undefined ? String(body.category).trim() : String(existing.category_name);
+        const catSlug = category.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const catId = `cat_${catSlug}`;
+        const description = body.description !== undefined ? String(body.description) : String(existing.description || '');
+        const rawImage = body.imageUrl !== undefined ? body.imageUrl : body.image;
+        const imageUrl = rawImage !== undefined ? String(rawImage).trim() : String(existing.image_url || '');
+        const isVeg = body.isVegetarian !== undefined ? (body.isVegetarian ? 1 : 0) : Number(existing.is_vegetarian ?? 1);
+        const foodType = isVeg ? 'Veg' : 'Non-Veg';
+        const isAvail = body.isAvailable !== undefined ? (body.isAvailable ? 1 : 0) : Number(existing.is_available ?? 1);
+        const now = Date.now();
+        await db.batch([
+          db.prepare('INSERT OR IGNORE INTO categories (id, name, slug, description, display_order, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 99, 1, ?, ?)').bind(catId, category, catSlug, `${category} items`, now, now),
+          db.prepare('UPDATE food_items SET name = ?, description = ?, price = ?, category_id = ?, category_name = ?, food_type = ?, image_url = ?, is_available = ?, is_vegetarian = ?, updated_at = ? WHERE id = ?').bind(name, description, price, catId, category, foodType, imageUrl, isAvail, isVeg, now, fid),
+        ]);
+        const updated = await db.prepare('SELECT f.*, i.stock_quantity, i.reserved_quantity, i.low_stock_threshold, i.unit, i.version as inv_version FROM food_items f JOIN inventory i ON i.food_item_id = f.id WHERE f.id = ?').bind(fid).first();
+        return jsonResponse({ item: mapFood(updated!) });
+      }
+
       const stockMatch = pathname.match(/^\/api\/menu\/([^/]+)\/stock$/);
       if (stockMatch && request.method === 'POST') {
         if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
