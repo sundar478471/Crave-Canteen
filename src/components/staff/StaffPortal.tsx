@@ -8,7 +8,7 @@ import { QrFulfillmentScanner } from './QrFulfillmentScanner';
 import {
   ChefHat, LayoutDashboard, ClipboardList, KeyRound, Flame, PackageCheck,
   History, Utensils, Package, Users, ShieldCheck, LogOut, RefreshCw,
-  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw, Monitor, QrCode
+  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw, Monitor, QrCode, Volume2, VolumeX, Hash
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -61,6 +61,8 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   const [paymentGatewayStatus, setPaymentGatewayStatus] = useState<'ACTIVE' | 'DISABLED' | 'NOT_INTEGRATED'>('NOT_INTEGRATED');
   const [inspectOrder, setInspectOrder] = useState<Order | null>(null);
   const [editingFood, setEditingFood] = useState<{ id: string; name: string; price: string; category: string; description: string } | null>(null);
+  const [stockEditItem, setStockEditItem] = useState<{ id: string; name: string; stockQuantity: string; reservedQuantity: number; version?: number } | null>(null);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [viewingUser, setViewingUser] = useState<User | null>(null);
   const [editingUser, setEditingUser] = useState<{
     id: string;
@@ -209,12 +211,33 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   };
 
+  const speakOrderReady = useCallback(
+    (order: { shortCode?: string; id: string; items: Array<{ name: string; quantity: number }> }, force = false) => {
+      if (!force && !voiceEnabled) return;
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const itemsText = order.items.map((i) => `${i.quantity} ${i.name}`).join(', ');
+        const msg = new SpeechSynthesisUtterance(
+          `Order ${order.shortCode || order.id} is ready for pickup. Items: ${itemsText}`
+        );
+        msg.rate = 0.95;
+        msg.pitch = 1;
+        window.speechSynthesis.speak(msg);
+      } catch {
+        // ignore speech synthesis errors
+      }
+    },
+    [voiceEnabled]
+  );
+
   const handleMarkReady = async (order: Order) => {
     setBusyOrderId(order.id);
     setFeedback(null);
     try {
       const updated = await serverApi.markReady(order.id, order.version);
       setFeedback({ type: 'success', message: `Order ${updated.shortCode} is Ready! Collection token issued to student.` });
+      speakOrderReady(updated as unknown as Order);
       await onUpdateStatus(updated.id, OrderStatus.READY);
     } catch (err: any) {
       setFeedback({ type: 'error', message: err?.message || 'Could not mark ready' });
@@ -270,6 +293,37 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
       await loadAdminData();
     } catch (err: any) {
       setFeedback({ type: 'error', message: err?.message || 'Stock adjustment failed' });
+    }
+  };
+
+  const handleSetExactStock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stockEditItem) return;
+    const nextStock = Math.floor(Number(stockEditItem.stockQuantity));
+    if (!Number.isFinite(nextStock) || nextStock < 0) {
+      setFeedback({ type: 'error', message: 'Enter a valid non-negative stock quantity.' });
+      return;
+    }
+    if (nextStock < stockEditItem.reservedQuantity) {
+      setFeedback({
+        type: 'error',
+        message: `Total stock (${nextStock}) cannot be less than currently reserved portions (${stockEditItem.reservedQuantity}).`,
+      });
+      return;
+    }
+    setFeedback(null);
+    try {
+      await serverApi.adjustStock(stockEditItem.id, {
+        stockQuantity: nextStock,
+        expectedVersion: stockEditItem.version,
+        reason: 'ADMIN_STOCK_SET',
+      });
+      setFeedback({ type: 'success', message: `Stock for ${stockEditItem.name} set to ${nextStock}.` });
+      setStockEditItem(null);
+      await onUpdateMenu(menuItems);
+      await loadAdminData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Stock update failed' });
     }
   };
 
@@ -623,6 +677,12 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
         {/* INCOMING (BOOKED) + ARRIVAL VERIFICATION */}
         {activeTab === 'incoming' && (
           <div className="space-y-6">
+            <QrFulfillmentScanner
+              onOrderUpdated={async (orderId, nextStatus) => {
+                await onUpdateStatus(orderId, nextStatus);
+              }}
+              onNotify={(type, message) => setFeedback({ type, message })}
+            />
             <form onSubmit={(e) => handleVerifyArrival(e)} className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <label htmlFor="arrival-token-input" className="block text-sm font-bold">
                 Verify Student Arrival – Token or Order Reference
@@ -671,14 +731,25 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                       ))}
                     </ul>
                     <p className="text-xs font-medium pt-1 tabular-nums">Total: ₹{order.totalAmount} (Payment: {order.paymentStatus || 'NOT_INTEGRATED'})</p>
-                    <button
-                      type="button"
-                      onClick={() => setInspectOrder(order)}
-                      className="w-full py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>View Details</span>
-                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => speakOrderReady(order, true)}
+                        className="px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                        title="Announce order number and items"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>Speak</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInspectOrder(order)}
+                        className="flex-1 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>View Details</span>
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -689,6 +760,12 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
         {/* ARRIVED ORDERS -> START PREPARING */}
         {activeTab === 'arrived' && (
           <div className="space-y-4">
+            <QrFulfillmentScanner
+              onOrderUpdated={async (orderId, nextStatus) => {
+                await onUpdateStatus(orderId, nextStatus);
+              }}
+              onNotify={(type, message) => setFeedback({ type, message })}
+            />
             {arrivedOrders.length === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
                 No arrived orders waiting for preparation.
@@ -741,6 +818,12 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
         {/* PREPARING -> MARK READY */}
         {activeTab === 'preparing' && (
           <div className="space-y-4">
+            <QrFulfillmentScanner
+              onOrderUpdated={async (orderId, nextStatus) => {
+                await onUpdateStatus(orderId, nextStatus);
+              }}
+              onNotify={(type, message) => setFeedback({ type, message })}
+            />
             {preparingOrders.length === 0 ? (
               <div className="p-8 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-500">
                 No orders currently in preparation.
@@ -788,6 +871,32 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
         {/* READY -> COLLECTION VERIFICATION */}
         {activeTab === 'ready' && (
           <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-4 rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800">
+              <div>
+                <h3 className="text-sm font-semibold">Ready for Pickup &amp; Delivery</h3>
+                <p className="text-xs text-zinc-500">Automatically speaks order number and food items when marked Ready.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoiceEnabled((v) => !v)}
+                className={`px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                  voiceEnabled
+                    ? 'border-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                    : 'border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400'
+                }`}
+              >
+                {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                <span>Voice: {voiceEnabled ? 'On' : 'Muted'}</span>
+              </button>
+            </div>
+
+            <QrFulfillmentScanner
+              onOrderUpdated={async (orderId, nextStatus) => {
+                await onUpdateStatus(orderId, nextStatus);
+              }}
+              onNotify={(type, message) => setFeedback({ type, message })}
+            />
+
             <form onSubmit={(e) => handleVerifyCollection(e)} className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <label htmlFor="collection-token-input" className="block text-sm font-bold">
                 Verify Student Collection Token (Manual Entry)
@@ -830,14 +939,25 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                         <li key={idx}>{i.quantity}x {i.name}</li>
                       ))}
                     </ul>
-                    <button
-                      type="button"
-                      onClick={() => setInspectOrder(order)}
-                      className="w-full py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
-                    >
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>View Details</span>
-                    </button>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => speakOrderReady(order, true)}
+                        className="px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                        title="Announce order number and items"
+                      >
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>Speak</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setInspectOrder(order)}
+                        className="flex-1 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-zinc-50 dark:hover:bg-zinc-800 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>View Details</span>
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -995,8 +1115,24 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                           </span>
                         </td>
                         <td className="p-3 flex items-center gap-1.5">
-                          <button type="button" onClick={() => handleStockAdjust(item, 5)} className="px-2 py-1 rounded bg-zinc-100 dark:bg-zinc-800 font-medium tabular-nums">+5</button>
-                          <button type="button" onClick={() => handleStockAdjust(item, -1)} className="px-2 py-1 rounded bg-zinc-100 dark:bg-zinc-800 font-medium tabular-nums">-1</button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStockEditItem({
+                                id: item.id,
+                                name: item.name,
+                                stockQuantity: String(item.stockQuantity ?? 0),
+                                reservedQuantity: Number(item.reservedQuantity ?? 0),
+                                version: (item as any).version,
+                              })
+                            }
+                            title="Set exact stock quantity"
+                            aria-label={`Set stock quantity for ${item.name}`}
+                            className="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 font-medium inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Hash className="w-3 h-3" />
+                            <span>Qty</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -1177,6 +1313,40 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
           </div>
         )}
         {/* EDIT FOOD ITEM MODAL */}
+        {stockEditItem && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <form onSubmit={handleSetExactStock} className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold">Set Stock Quantity</h3>
+                <button type="button" onClick={() => setStockEditItem(null)} aria-label="Close stock modal">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{stockEditItem.name}</p>
+              <p className="text-[11px] text-zinc-500">
+                Currently reserved by active orders: <strong className="tabular-nums">{stockEditItem.reservedQuantity}</strong>. Total stock must be at least {stockEditItem.reservedQuantity}.
+              </p>
+              <input
+                required
+                type="number"
+                min={stockEditItem.reservedQuantity}
+                step="1"
+                value={stockEditItem.stockQuantity}
+                onChange={(e) => setStockEditItem({ ...stockEditItem, stockQuantity: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-sm font-mono font-semibold"
+              />
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setStockEditItem(null)} className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 text-white text-xs font-medium">
+                  Update Stock
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
         {editingFood && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-zinc-950/60">
             <form
