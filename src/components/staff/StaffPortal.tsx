@@ -6,7 +6,7 @@ import { OrderDetailsModal } from '../orders/OrderDetailsModal';
 import {
   ChefHat, LayoutDashboard, ClipboardList, KeyRound, Flame, PackageCheck,
   History, Utensils, Package, Users, ShieldCheck, LogOut, RefreshCw,
-  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2
+  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2, RotateCcw
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -227,6 +227,23 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
       setFeedback({ type: 'error', message: err?.message || 'Collection verification failed' });
     } finally {
       setVerifyingToken(false);
+    }
+  };
+
+  const handleReactivateOrder = async (order: Order) => {
+    setBusyOrderId(order.id);
+    setFeedback(null);
+    try {
+      const updated = await serverApi.reactivateOrder(order.id, order.version);
+      setFeedback({
+        type: 'success',
+        message: `Order ${updated.shortCode} reactivated (Booked) with new arrival token ${updated.arrivalToken?.token || ''}.`,
+      });
+      await onUpdateStatus(updated.id, OrderStatus.BOOKED);
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Failed to reactivate expired order' });
+    } finally {
+      setBusyOrderId(null);
     }
   };
 
@@ -810,13 +827,26 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                     <td className="p-3 tabular-nums">₹{o.totalAmount}</td>
                     <td className="p-3 tabular-nums">{new Date(o.createdAt).toLocaleString()}</td>
                     <td className="p-3">
-                      <button
-                        type="button"
-                        onClick={() => setInspectOrder(o)}
-                        className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-                      >
-                        View
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setInspectOrder(o)}
+                          className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        >
+                          View
+                        </button>
+                        {isAdmin && o.status === OrderStatus.EXPIRED && (
+                          <button
+                            type="button"
+                            disabled={busyOrderId === o.id}
+                            onClick={() => handleReactivateOrder(o)}
+                            className="px-2.5 py-1 rounded-md bg-orange-700 hover:bg-orange-800 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {busyOrderId === o.id ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+                            <span>Reactivate</span>
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

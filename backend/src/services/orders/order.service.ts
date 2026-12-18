@@ -925,4 +925,97 @@ export class OrderService {
 
     return finalOrder;
   }
+
+  /**
+   * Admin reactivates an Expired order back to Booked, atomically re-reserving stock and issuing a fresh arrival token.
+   */
+  static reactivateExpiredOrder(
+    orderId: string,
+    expectedVersion: number | undefined,
+    adminUser: SafeUser,
+    ipAddress?: string
+  ): OrderDTO {
+    const reactivated = runTransaction((db) => {
+      const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown> | undefined;
+      if (!orderRow) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+
+      if (orderRow.status !== 'Expired') {
+        throw Object.assign(
+          new Error(`Only Expired orders can be reactivated (current status: '${String(orderRow.status)}')`),
+          { statusCode: 409 }
+        );
+      }
+
+      const currentVersion = Number(orderRow.version);
+      if (expectedVersion !== undefined && Number(expectedVersion) !== currentVersion) {
+        throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
+      }
+
+      const now = Date.now();
+      const expiresAt = now + config.tokenTtlMs;
+      const items = db
+        .prepare('SELECT food_item_id, item_name, quantity FROM order_items WHERE order_id = ?')
+        .all(orderId) as Array<{ food_item_id: string; item_name: string; quantity: number }>;
+
+      for (const item of items) {
+        const reserveRes = db
+          .prepare(`
+            UPDATE inventory
+            SET reserved_quantity = reserved_quantity + ?, version = version + 1, updated_at = ?
+            WHERE food_item_id = ? AND (stock_quantity - reserved_quantity) >= ?
+          `)
+          .run(item.quantity, now, item.food_item_id, item.quantity);
+
+        if (reserveRes.changes === 0) {
+          throw Object.assign(
+            new Error(`Insufficient stock to reactivate order for '${item.item_name}'.`),
+            { statusCode: 409 }
+          );
+        }
+
+        db.prepare(`
+          INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at)
+          VALUES (?, ?, 0, ?, 'ORDER_REACTIVATED_RESERVE', ?, ?, ?)
+        `).run(`mov_${generateRandomHex(8)}`, item.food_item_id, item.quantity, orderId, adminUser.id, now);
+      }
+
+      const upd = db
+        .prepare(`
+          UPDATE orders
+          SET status = 'Booked', expired_at = NULL, expires_at = ?, version = version + 1, updated_at = ?
+          WHERE id = ? AND version = ? AND status = 'Expired'
+        `)
+        .run(expiresAt, now, orderId, currentVersion);
+
+      if (upd.changes === 0) {
+        throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
+      }
+
+      const rawArrivalToken = generateVerificationToken('ARR');
+      db.prepare('DELETE FROM arrival_tokens WHERE order_id = ? AND used_at IS NULL').run(orderId);
+      db.prepare(`
+        INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(`arr_${generateRandomHex(8)}`, orderId, sha256(rawArrivalToken), rawArrivalToken, expiresAt, now);
+
+      db.prepare(`
+        INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
+        VALUES (?, ?, 'Expired', 'Booked', ?, ?, 'Expired order reactivated by admin; stock re-reserved and new arrival token issued', ?)
+      `).run(`evt_${generateRandomHex(8)}`, orderId, adminUser.id, adminUser.role, now);
+
+      const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as Record<string, unknown>;
+      return hydrateOrder(db, refreshed, true);
+    });
+
+    AuditService.log({
+      actorId: adminUser.id,
+      actorRole: adminUser.role,
+      action: 'ORDER_REACTIVATED',
+      entityType: 'orders',
+      entityId: orderId,
+      ipAddress,
+    });
+
+    return reactivated;
+  }
 }

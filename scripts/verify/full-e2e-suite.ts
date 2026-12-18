@@ -639,6 +639,30 @@ async function main() {
 
     const adminDeleteUser = await apiCall(baseUrl, 'DELETE', `/api/users/${crudUserId}`, adminJar);
     assert(adminDeleteUser.status === 200 && adminDeleteUser.data.success === true, 'Admin deletes user without orders via DELETE /api/users/:id (200)');
+
+    // Expired order reactivation (Admin only, atomic stock re-reserve, new ARR token)
+    const s7ExpOrdRes = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'COUNTER',
+      idempotencyKey: `s7-exp-${Date.now()}`,
+    });
+    const s7ExpOrderId = s7ExpOrdRes.data.order.id as string;
+    getDb().prepare("UPDATE orders SET expires_at = ? WHERE id = ?").run(Date.now() - 1000, s7ExpOrderId);
+    await apiCall(baseUrl, 'GET', `/api/orders/${s7ExpOrderId}`, studentJar);
+
+    const staffReactivateTry = await apiCall(baseUrl, 'POST', `/api/orders/${s7ExpOrderId}/reactivate`, staffJar, {});
+    assert(staffReactivateTry.status === 403, 'Non-admin Kitchen Staff cannot reactivate Expired order (403)');
+
+    const adminReactivate = await apiCall(baseUrl, 'POST', `/api/orders/${s7ExpOrderId}/reactivate`, adminJar, {});
+    assert(
+      adminReactivate.status === 200 &&
+        adminReactivate.data.order?.status === 'Booked' &&
+        /^ARR-[A-F0-9]+$/.test(adminReactivate.data.order?.arrivalToken?.token || ''),
+      'Admin reactivates Expired order to Booked with fresh ARR-... token (200)'
+    );
+
+    const repeatReactivate = await apiCall(baseUrl, 'POST', `/api/orders/${s7ExpOrderId}/reactivate`, adminJar, {});
+    assert(repeatReactivate.status === 409, 'Reactivating a non-Expired (Booked) order is rejected (409)');
   } finally {
     server.close();
     closeDatabase();

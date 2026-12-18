@@ -257,6 +257,14 @@ export const serverApi = {
     return data.order;
   },
 
+  async reactivateOrder(orderId: string, expectedVersion?: number): Promise<ServerOrder> {
+    const data = await apiRequest<{ order: ServerOrder }>(`/api/orders/${encodeURIComponent(orderId)}/reactivate`, {
+      method: 'POST',
+      body: JSON.stringify({ expectedVersion }),
+    });
+    return data.order;
+  },
+
   async verifyArrival(token: string, orderId?: string, expectedVersion?: number): Promise<ServerOrder> {
     const data = await apiRequest<{ order: ServerOrder }>('/api/orders/verify-arrival', {
       method: 'POST',

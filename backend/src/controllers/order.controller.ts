@@ -117,4 +117,18 @@ export class OrderController {
       next(e);
     }
   }
+
+  static reactivateOrder(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+    try {
+      const order = OrderService.reactivateExpiredOrder(
+        String(req.params.id),
+        req.body?.expectedVersion,
+        req.user!,
+        req.ip
+      );
+      res.json({ success: true, order });
+    } catch (e) {
+      next(e);
+    }
+  }
 }

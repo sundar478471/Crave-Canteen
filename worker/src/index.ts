@@ -1114,7 +1114,7 @@ export default {
       }
 
       // Order-specific routes (/api/orders/:id/...)
-      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel))?$/);
+      const ordMatch = pathname.match(/^\/api\/orders\/([^/]+)(?:\/(prepare|ready|cancel|reactivate))?$/);
       if (ordMatch) {
         const orderId = decodeURIComponent(ordMatch[1]);
         const action = ordMatch[2];
@@ -1191,7 +1191,51 @@ export default {
           }
           await db.batch(stmts);
           const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
-          return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, String(orderRow.user_id) === auth.user.id) });
+          return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, String(orderRow.user_id) === auth.user.id || ADMIN_ROLES.has(auth.user.role.toUpperCase())) });
+        }
+
+        if (action === 'reactivate' && request.method === 'POST') {
+          if (!ADMIN_ROLES.has(auth.user.role.toUpperCase())) return jsonResponse({ error: 'Forbidden' }, 403);
+          if (orderRow.status !== 'Expired') {
+            return jsonResponse({ error: `Only Expired orders can be reactivated (current status: '${String(orderRow.status)}')` }, 409);
+          }
+
+          const now = Date.now();
+          const ttlMin = Math.max(1, Number(env.TOKEN_TTL_MINUTES || 15));
+          const expiresAt = now + ttlMin * 60 * 1000;
+          const itemsRes = await db.prepare('SELECT food_item_id, item_name, quantity FROM order_items WHERE order_id = ?').bind(orderId).all();
+          const items = (itemsRes.results || []) as Array<{ food_item_id: string; item_name: string; quantity: number }>;
+
+          for (const it of items) {
+            const inv = await db.prepare('SELECT stock_quantity, reserved_quantity FROM inventory WHERE food_item_id = ?').bind(it.food_item_id).first<{ stock_quantity: number; reserved_quantity: number }>();
+            const avail = inv ? Number(inv.stock_quantity) - Number(inv.reserved_quantity) : 0;
+            if (avail < Number(it.quantity)) {
+              return jsonResponse({ error: `Insufficient stock to reactivate order for '${it.item_name}'.` }, 409);
+            }
+          }
+
+          const rawArr = `ARR-${randomHex(6).toUpperCase()}`;
+          const stmts = items.flatMap((it) => [
+            db.prepare('UPDATE inventory SET reserved_quantity = reserved_quantity + ?, version = version + 1, updated_at = ? WHERE food_item_id = ? AND (stock_quantity - reserved_quantity) >= ?').bind(it.quantity, now, it.food_item_id, it.quantity),
+            db.prepare("INSERT INTO inventory_movements (id, food_item_id, delta_stock, delta_reserved, reason, reference_id, actor_id, created_at) VALUES (?, ?, 0, ?, 'ORDER_REACTIVATED_RESERVE', ?, ?, ?)").bind(`mov_${randomHex(8)}`, it.food_item_id, it.quantity, orderId, auth.user.id, now),
+          ]);
+          stmts.push(
+            db.prepare("UPDATE orders SET status = 'Booked', expired_at = NULL, expires_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = 'Expired'").bind(expiresAt, now, orderId),
+            db.prepare('DELETE FROM arrival_tokens WHERE order_id = ? AND used_at IS NULL').bind(orderId),
+            db.prepare('INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(`arr_${randomHex(8)}`, orderId, sha256(rawArr), rawArr, expiresAt, now),
+            db.prepare("INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, 'Expired', 'Booked', ?, ?, 'Expired order reactivated by admin; stock re-reserved and new arrival token issued', ?)").bind(`evt_${randomHex(8)}`, orderId, auth.user.id, auth.user.role, now)
+          );
+          await db.batch(stmts);
+          await logAudit(db, {
+            actorId: auth.user.id,
+            actorRole: auth.user.role,
+            action: 'ORDER_REACTIVATED',
+            entityType: 'orders',
+            entityId: orderId,
+            ip,
+          });
+          const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
+          return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, true) });
         }
       }
 
