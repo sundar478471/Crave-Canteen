@@ -110,13 +110,60 @@ const App: React.FC = () => {
     };
   }, []);
 
-  // Periodic live sync from server (authoritative stock & order state)
+  const broadcastSync = useCallback(() => {
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const ch = new BroadcastChannel('cravecanteen-sync');
+        ch.postMessage({ type: 'REFRESH', ts: Date.now() });
+        ch.close();
+      }
+      localStorage.setItem('cravecanteen_sync_ping', String(Date.now()));
+    } catch {
+      // Ignore storage/broadcast errors in restricted contexts
+    }
+  }, []);
+
+  // Periodic & cross-tab live sync from server (authoritative stock & order state)
   useEffect(() => {
     if (!currentUser?.id) return;
+
     const interval = setInterval(() => {
-      refreshData();
-    }, 8000);
-    return () => clearInterval(interval);
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        refreshData();
+      }
+    }, 3000);
+
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        refreshData();
+      }
+    };
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      bc = new BroadcastChannel('cravecanteen-sync');
+      bc.onmessage = () => {
+        refreshData();
+      };
+    }
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'cravecanteen_sync_ping') {
+        refreshData();
+      }
+    };
+
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('storage', onStorage);
+      if (bc) bc.close();
+    };
   }, [currentUser?.id, refreshData]);
 
   const handleLogin = async (user: User) => {
@@ -207,10 +254,12 @@ const App: React.FC = () => {
 
   const handleUpdateOrderStatus = async () => {
     await refreshData();
+    broadcastSync();
   };
 
   const handleUpdateMenu = async () => {
     await refreshData();
+    broadcastSync();
   };
 
   const getSubTabFromPath = (path: string): NavTab => {
@@ -287,6 +336,10 @@ const App: React.FC = () => {
             onUpdateMenu={handleUpdateMenu}
             onLogout={handleLogout}
             onUserUpdated={(u) => setCurrentUser(u)}
+            onRefreshData={async () => {
+              await refreshData();
+              broadcastSync();
+            }}
             userRole={currentUser.role}
           />
         )}
@@ -305,7 +358,10 @@ const App: React.FC = () => {
             onUserUpdated={(u) => setCurrentUser(u)}
             activePathTab={activeTab}
             onNavigateTab={handleNavigateTab}
-            onRefreshData={() => refreshData()}
+            onRefreshData={async () => {
+              await refreshData();
+              broadcastSync();
+            }}
           />
         )}
 
@@ -323,7 +379,10 @@ const App: React.FC = () => {
             onUserUpdated={(u) => setCurrentUser(u)}
             activePathTab={activeTab}
             onNavigateTab={handleNavigateTab}
-            onRefreshData={() => refreshData()}
+            onRefreshData={async () => {
+              await refreshData();
+              broadcastSync();
+            }}
           />
         )}
 

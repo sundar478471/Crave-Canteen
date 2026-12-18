@@ -195,6 +195,17 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   }, [activeTab, loadAdminData]);
 
+  // Keep Admin dashboard stats & audit logs in sync automatically when orders change
+  const ordersSyncKey = orders.map((o) => `${o.id}:${o.status}:${o.paymentStatus}`).join('|');
+  useEffect(() => {
+    if (!isAdmin) return;
+    if (activeTab !== 'dashboard' && activeTab !== 'audit') return;
+    Promise.all([
+      serverApi.getAdminDashboard().then(setAdminStats).catch(() => {}),
+      activeTab === 'audit' ? serverApi.getAuditLogs(100).then(setAuditLogs).catch(() => {}) : Promise.resolve(),
+    ]);
+  }, [isAdmin, activeTab, ordersSyncKey]);
+
   const handleRefresh = async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
