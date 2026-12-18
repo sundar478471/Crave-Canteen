@@ -3,7 +3,7 @@ import { Order, OrderStatus } from '../../types';
 import { serverApi } from '../../services/api/serverApi';
 import {
   X, CheckCircle2, Clock, ChefHat, PackageCheck, AlertCircle,
-  RotateCcw, KeyRound, Loader2, User as UserIcon, CreditCard, MapPin
+  RotateCcw, KeyRound, Loader2, User as UserIcon, CreditCard, MapPin, Copy, Check
 } from 'lucide-react';
 
 interface OrderDetailsModalProps {
@@ -26,6 +26,19 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const [copiedToken, setCopiedToken] = useState<'ARRIVAL' | 'COLLECTION' | null>(null);
+
+  const handleCopyToken = async (value: string, kind: 'ARRIVAL' | 'COLLECTION') => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+      }
+      setCopiedToken(kind);
+      setTimeout(() => setCopiedToken((prev) => (prev === kind ? null : prev)), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   useEffect(() => {
     setOrder(initialOrder);
@@ -152,13 +165,24 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
 
           {/* Purpose-Specific Verification Tokens */}
           {displayOrder.status === OrderStatus.BOOKED && displayOrder.arrivalToken?.token && (
-            <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-center space-y-1">
+            <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-center space-y-2">
               <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 block">
                 Arrival verification token (give to counter staff)
               </span>
-              <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-orange-700 dark:text-orange-400">
-                {displayOrder.arrivalToken.token}
-              </p>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-orange-700 dark:text-orange-400">
+                  {displayOrder.arrivalToken.token}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopyToken(displayOrder.arrivalToken!.token, 'ARRIVAL')}
+                  aria-label="Copy arrival token"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-700 cursor-pointer"
+                >
+                  {copiedToken === 'ARRIVAL' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedToken === 'ARRIVAL' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                 Expires at{' '}
                 {new Date(displayOrder.arrivalToken.expiresAt).toLocaleTimeString([], {
@@ -170,13 +194,24 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
           )}
 
           {displayOrder.status === OrderStatus.READY && displayOrder.collectionToken?.token && (
-            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-center space-y-1">
+            <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-center space-y-2">
               <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300 block">
                 Collection verification token (give at pickup)
               </span>
-              <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-emerald-800 dark:text-emerald-200">
-                {displayOrder.collectionToken.token}
-              </p>
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <p className="text-2xl font-mono font-semibold tracking-widest tabular-nums text-emerald-800 dark:text-emerald-200">
+                  {displayOrder.collectionToken.token}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleCopyToken(displayOrder.collectionToken!.token, 'COLLECTION')}
+                  aria-label="Copy collection token"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-emerald-950 text-xs font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900 cursor-pointer"
+                >
+                  {copiedToken === 'COLLECTION' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedToken === 'COLLECTION' ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                 Single-use • Expires at{' '}
                 {new Date(displayOrder.collectionToken.expiresAt).toLocaleTimeString([], {

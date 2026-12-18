@@ -13,5 +13,7 @@ router.use(requireRole(ADMIN_ROLES));
 router.get('/', UserController.listUsers);
 router.post('/', UserController.createUser);
 router.patch('/:id/status', UserController.updateStatus);
+router.patch('/:id', UserController.updateUser);
+router.delete('/:id', UserController.deleteUser);
 
 export default router;

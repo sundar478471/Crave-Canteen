@@ -318,6 +318,33 @@ export const serverApi = {
     });
   },
 
+  async updateUser(
+    userId: string,
+    payload: {
+      name?: string;
+      email?: string;
+      role?: string;
+      department?: string;
+      employeeId?: string;
+      studentId?: string;
+      phoneNumber?: string;
+      status?: 'ACTIVE' | 'SUSPENDED' | 'INACTIVE';
+      password?: string;
+    }
+  ): Promise<User> {
+    const data = await apiRequest<{ user: any }>(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    return mapServerUser(data.user);
+  },
+
+  async deleteUser(userId: string): Promise<void> {
+    await apiRequest(`/api/users/${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+    });
+  },
+
   async getAdminDashboard(): Promise<any> {
     return apiRequest('/api/admin/dashboard');
   },

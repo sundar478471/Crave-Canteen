@@ -66,7 +66,7 @@ export class AdminController {
         },
         integrations: {
           payment: PaymentAdapter.getStatus(),
-          notifications: { whatsapp: 'NOT_INTEGRATED', email: process.env.SMTP_USER ? 'CONFIGURED' : 'DISABLED' },
+          notifications: { email: process.env.SMTP_USER ? 'CONFIGURED' : 'DISABLED' },
         },
       });
     } catch (e) {

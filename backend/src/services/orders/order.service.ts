@@ -410,7 +410,23 @@ export class OrderService {
       ? (db.prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200').all() as Array<Record<string, unknown>>)
       : (db.prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(user.id) as Array<Record<string, unknown>>);
 
-    return rows.map((r) => hydrateOrder(db, r, !isStaff || String(r.user_id) === user.id));
+    const isAdmin = ['ADMIN', 'SUPER_ADMIN'].includes(user.role.toUpperCase());
+    return rows.map((r) => hydrateOrder(db, r, isAdmin || String(r.user_id) === user.id));
+  }
+
+  private static ensureBookedArrivalToken(orderRow: Record<string, unknown>): void {
+    if (orderRow.status !== 'Booked') return;
+    const db = getDb();
+    const orderId = String(orderRow.id);
+    const existing = db.prepare('SELECT id FROM arrival_tokens WHERE order_id = ?').get(orderId);
+    if (existing) return;
+    const now = Date.now();
+    const expiresAt = Number(orderRow.expires_at) || now + config.tokenTtlMs;
+    const rawArrivalToken = generateVerificationToken('ARR');
+    db.prepare(`
+      INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(`arr_${generateRandomHex(8)}`, orderId, sha256(rawArrivalToken), rawArrivalToken, expiresAt, now);
   }
 
   static getOrderById(orderId: string, user: SafeUser): OrderDTO {
@@ -423,14 +439,16 @@ export class OrderService {
     const isStaff = ['STAFF', 'KITCHEN_STAFF', 'COUNTER_STAFF', 'CANTEEN_MANAGER', 'ADMIN', 'SUPER_ADMIN'].includes(
       user.role.toUpperCase()
     );
+    const isAdmin = ['ADMIN', 'SUPER_ADMIN'].includes(user.role.toUpperCase());
     if (!isStaff && String(row.user_id) !== user.id) {
       throw Object.assign(new Error('Forbidden: you cannot access another user order'), { statusCode: 403 });
     }
-    return hydrateOrder(db, row, !isStaff || String(row.user_id) === user.id);
+    this.ensureBookedArrivalToken(row);
+    return hydrateOrder(db, row, isAdmin || String(row.user_id) === user.id);
   }
 
   /**
-   * Kitchen staff verifies student's Arrival Token: Booked -> Arrived.
+   * Kitchen staff verifies student's Arrival Token (ARR-...) or Order Reference (CC-...): Booked -> Arrived.
    */
   static verifyArrival(
     input: { token: string; orderId?: string; expectedVersion?: number },
@@ -439,42 +457,80 @@ export class OrderService {
   ): OrderDTO {
     const rawToken = (input.token || '').trim().toUpperCase();
     if (!rawToken) {
-      throw Object.assign(new Error('Arrival token is required'), { statusCode: 400 });
+      throw Object.assign(new Error('Arrival token or order reference is required'), { statusCode: 400 });
     }
     this.expireStaleOrders();
 
+    const isOrderRef = /^CC-[A-Z0-9]{4,12}$/.test(rawToken);
+    let verificationMode: 'ARRIVAL_TOKEN' | 'ORDER_REFERENCE' = 'ARRIVAL_TOKEN';
+
     const updated = runTransaction((db) => {
-      const tokenHash = sha256(rawToken);
-      const arrRow = db.prepare('SELECT * FROM arrival_tokens WHERE token_hash = ?').get(tokenHash) as Record<string, unknown> | undefined;
-
-      if (!arrRow) {
-        const colMatch = db.prepare('SELECT id FROM collection_tokens WHERE token_hash = ?').get(tokenHash);
-        if (colMatch) {
-          throw Object.assign(new Error('Collection token cannot be used for arrival verification'), { statusCode: 400 });
-        }
-        throw Object.assign(new Error('Invalid arrival token'), { statusCode: 400 });
-      }
-
-      if (arrRow.used_at !== null && arrRow.used_at !== undefined) {
-        throw Object.assign(new Error('Arrival token has already been used (replay rejected)'), { statusCode: 409 });
-      }
-
       const now = Date.now();
-      if (Number(arrRow.expires_at) < now) {
-        throw Object.assign(new Error('Arrival token has expired'), { statusCode: 410 });
-      }
+      let targetOrderId: string;
+      let arrRowId: string | null = null;
 
-      const targetOrderId = String(arrRow.order_id);
-      if (input.orderId && input.orderId !== targetOrderId) {
-        throw Object.assign(new Error('Arrival token does not match the specified order'), { statusCode: 400 });
+      if (isOrderRef) {
+        verificationMode = 'ORDER_REFERENCE';
+        const matched = db
+          .prepare('SELECT * FROM orders WHERE UPPER(short_code) = ?')
+          .all(rawToken) as Array<Record<string, unknown>>;
+        if (matched.length === 0) {
+          throw Object.assign(new Error('Order not found or reference is invalid.'), { statusCode: 404 });
+        }
+        if (matched.length > 1) {
+          throw Object.assign(new Error('Ambiguous order reference; please use the full ARR-... token.'), { statusCode: 409 });
+        }
+        const refOrder = matched[0];
+        targetOrderId = String(refOrder.id);
+        if (input.orderId && input.orderId !== targetOrderId) {
+          throw Object.assign(new Error('Order reference does not match the specified order'), { statusCode: 400 });
+        }
+        const existingArr = db
+          .prepare('SELECT id FROM arrival_tokens WHERE order_id = ? AND used_at IS NULL')
+          .get(targetOrderId) as { id: string } | undefined;
+        arrRowId = existingArr?.id || null;
+      } else {
+        const tokenHash = sha256(rawToken);
+        const arrRow = db.prepare('SELECT * FROM arrival_tokens WHERE token_hash = ?').get(tokenHash) as Record<string, unknown> | undefined;
+
+        if (!arrRow) {
+          const colMatch = db.prepare('SELECT id FROM collection_tokens WHERE token_hash = ?').get(tokenHash);
+          if (colMatch) {
+            throw Object.assign(new Error('Collection token cannot be used for arrival verification'), { statusCode: 400 });
+          }
+          throw Object.assign(new Error('Invalid arrival token'), { statusCode: 400 });
+        }
+
+        if (arrRow.used_at !== null && arrRow.used_at !== undefined) {
+          throw Object.assign(new Error('Arrival token has already been used (replay rejected)'), { statusCode: 409 });
+        }
+
+        if (Number(arrRow.expires_at) < now) {
+          throw Object.assign(new Error('Arrival token has expired'), { statusCode: 410 });
+        }
+
+        targetOrderId = String(arrRow.order_id);
+        arrRowId = String(arrRow.id);
+        if (input.orderId && input.orderId !== targetOrderId) {
+          throw Object.assign(new Error('Arrival token does not match the specified order'), { statusCode: 400 });
+        }
       }
 
       const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown> | undefined;
       if (!orderRow) {
-        throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+        throw Object.assign(new Error('Order not found or reference is invalid.'), { statusCode: 404 });
       }
       if (orderRow.status !== 'Booked') {
         throw Object.assign(new Error(`Cannot verify arrival for order in status '${String(orderRow.status)}'`), { statusCode: 409 });
+      }
+      if (
+        (orderRow.payment_method === 'RAZORPAY' || orderRow.payment_status === 'FAILED') &&
+        orderRow.payment_status !== 'PAID'
+      ) {
+        throw Object.assign(
+          new Error(`Cannot verify arrival: online payment is not confirmed (${String(orderRow.payment_status)}).`),
+          { statusCode: 409 }
+        );
       }
 
       const currentVersion = Number(orderRow.version);
@@ -482,11 +538,13 @@ export class OrderService {
         throw Object.assign(new Error('Stale order version; please refresh'), { statusCode: 409 });
       }
 
-      db.prepare('UPDATE arrival_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').run(
-        now,
-        staffUser.id,
-        String(arrRow.id)
-      );
+      if (arrRowId) {
+        db.prepare('UPDATE arrival_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').run(
+          now,
+          staffUser.id,
+          arrRowId
+        );
+      }
 
       const upd = db.prepare(`
         UPDATE orders
@@ -498,10 +556,15 @@ export class OrderService {
         throw Object.assign(new Error('Concurrent order modification detected'), { statusCode: 409 });
       }
 
+      const note =
+        verificationMode === 'ORDER_REFERENCE'
+          ? `Arrival verified via order reference ${rawToken} by kitchen staff`
+          : 'Arrival token verified by kitchen staff';
+
       db.prepare(`
         INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at)
-        VALUES (?, ?, 'Booked', 'Arrived', ?, ?, 'Arrival token verified by kitchen staff', ?)
-      `).run(`evt_${generateRandomHex(8)}`, targetOrderId, staffUser.id, staffUser.role, now);
+        VALUES (?, ?, 'Booked', 'Arrived', ?, ?, ?, ?)
+      `).run(`evt_${generateRandomHex(8)}`, targetOrderId, staffUser.id, staffUser.role, note, now);
 
       const refreshed = db.prepare('SELECT * FROM orders WHERE id = ?').get(targetOrderId) as Record<string, unknown>;
       return hydrateOrder(db, refreshed, false);
@@ -513,6 +576,7 @@ export class OrderService {
       action: 'ORDER_ARRIVAL_VERIFIED',
       entityType: 'orders',
       entityId: updated.id,
+      details: { verificationMode, reference: rawToken },
       ipAddress,
     });
 

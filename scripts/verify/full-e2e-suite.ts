@@ -506,10 +506,10 @@ async function main() {
     const failedRow3 = getDb().prepare('SELECT payment_status FROM orders WHERE id = ?').get(rzpOrderId3) as { payment_status: string };
     assert(failedRow3.payment_status === 'FAILED', 'payment.failed marks unpaid order FAILED');
 
-    // 6b. Unpaid Razorpay order MUST NOT enter food preparation even after arrival
+    // 6b. Unpaid Razorpay order MUST NOT be arrival-verified or enter food preparation
     const arrToken3 = rzpOrd3Res.data.order.arrivalToken.token;
     const arr3Res = await apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: arrToken3 });
-    assert(arr3Res.status === 200, 'Arrival verified on unpaid Razorpay order');
+    assert(arr3Res.status === 409, 'Unpaid Razorpay order (FAILED) is blocked from arrival verification (409)');
     const prepUnpaidRes = await apiCall(baseUrl, 'POST', `/api/orders/${rzpOrderId3}/prepare`, staffJar, {});
     assert(prepUnpaidRes.status === 409, 'Unpaid Razorpay order (FAILED) is blocked from entering food preparation (409)');
 
@@ -533,6 +533,112 @@ async function main() {
 
     const refundedRow = getDb().prepare('SELECT payment_status, refund_status, refund_id FROM orders WHERE id = ?').get(rzpOrderId) as { payment_status: string; refund_status: string; refund_id: string };
     assert(refundedRow.payment_status === 'REFUNDED' && refundedRow.refund_status === 'PROCESSED' && refundedRow.refund_id === 'rfnd_Test001', 'refund.processed updates order to REFUNDED with provider refund_id');
+
+    console.log('\n🧪 Suite 7: Admin Token Visibility, Missing Token Recovery & CC-Reference Arrival Verification...');
+    // Re-login student, staff, admin since earlier logout invalidated student session
+    const s7Login = await apiCall(baseUrl, 'POST', '/api/auth/login', studentJar, {
+      email: 'student@cravecanteen.edu',
+      password: process.env.SEED_DEFAULT_PASSWORD || 'Crave@2026!',
+    });
+    assert(s7Login.status === 200, 'Student logged in for Suite 7');
+
+    // Create a Counter order and test Admin visibility + missing token recovery
+    const s7OrdRes = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'COUNTER',
+      idempotencyKey: `s7-ord-${Date.now()}`,
+    });
+    assert(s7OrdRes.status === 201 && Boolean(s7OrdRes.data.order?.arrivalToken?.token), 'New Counter order receives ARR-... arrival token');
+    const s7OrderId = s7OrdRes.data.order.id as string;
+    const s7ShortCode = s7OrdRes.data.order.shortCode as string;
+
+    // Admin can view arrival token; Kitchen Staff (non-admin) does not receive token in order details
+    const adminOrdDetail = await apiCall(baseUrl, 'GET', `/api/orders/${s7OrderId}`, adminJar);
+    assert(adminOrdDetail.status === 200 && Boolean(adminOrdDetail.data.order?.arrivalToken?.token), 'Authorized Admin sees student arrivalToken in order details');
+    const staffOrdDetail = await apiCall(baseUrl, 'GET', `/api/orders/${s7OrderId}`, staffJar);
+    assert(staffOrdDetail.status === 200 && !staffOrdDetail.data.order?.arrivalToken, 'Non-admin Kitchen Staff does not receive raw arrivalToken in order details');
+
+    // Simulate missing arrival_tokens row and verify safe recovery without duplicate order or stock change
+    const invBeforeRecovery = getDb().prepare('SELECT reserved_quantity FROM inventory WHERE food_item_id = ?').get(targetItem.id) as { reserved_quantity: number };
+    getDb().prepare('DELETE FROM arrival_tokens WHERE order_id = ?').run(s7OrderId);
+    const recoveredDetail = await apiCall(baseUrl, 'GET', `/api/orders/${s7OrderId}`, studentJar);
+    const invAfterRecovery = getDb().prepare('SELECT reserved_quantity FROM inventory WHERE food_item_id = ?').get(targetItem.id) as { reserved_quantity: number };
+    assert(recoveredDetail.status === 200 && /^ARR-[A-F0-9]+$/.test(recoveredDetail.data.order?.arrivalToken?.token || ''), 'Missing arrival token safely recovered on GET /api/orders/:id');
+    assert(invBeforeRecovery.reserved_quantity === invAfterRecovery.reserved_quantity, 'Token recovery does not double-reserve or release stock');
+
+    // Student cannot call verify-arrival
+    const stuVerifyAttempt = await apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', studentJar, { token: s7ShortCode });
+    assert(stuVerifyAttempt.status === 403, 'Student cannot verify arrival via CC reference (403)');
+
+    // Invalid CC reference rejected (404)
+    const badCcRef = await apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: 'CC-NOPE99' });
+    assert(badCcRef.status === 404, 'Invalid CC reference rejected (404)');
+
+    // Unpaid Razorpay order cannot be verified via CC reference (409)
+    const unpaidOrdRes = await apiCall(baseUrl, 'POST', '/api/orders', studentJar, {
+      items: [{ foodId: targetItem.id, quantity: 1 }],
+      paymentMethod: 'RAZORPAY',
+      idempotencyKey: `s7-unpaid-${Date.now()}`,
+    });
+    const unpaidCc = unpaidOrdRes.data.order.shortCode as string;
+    const unpaidVerify = await apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: unpaidCc });
+    assert(unpaidVerify.status === 409, 'Unpaid Razorpay order rejected at CC arrival verification (409)');
+
+    // Concurrent duplicate verification with lowercase CC reference -> exactly 1 succeeds (200), others 409
+    const lowerCc = s7ShortCode.toLowerCase();
+    const concurrentVerifies = await Promise.all([
+      apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: lowerCc }),
+      apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: lowerCc }),
+      apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: lowerCc }),
+    ]);
+    const ccOk = concurrentVerifies.filter((r) => r.status === 200).length;
+    const ccConflict = concurrentVerifies.filter((r) => r.status === 409).length;
+    assert(ccOk === 1 && ccConflict === 2, `Concurrent CC-reference verification: 1 succeeded, 2 rejected (${ccOk}/${ccConflict})`);
+
+    // Already-arrived CC reference rejected (409)
+    const repeatCc = await apiCall(baseUrl, 'POST', '/api/orders/verify-arrival', staffJar, { token: s7ShortCode });
+    assert(repeatCc.status === 409, 'Already-arrived order via CC reference rejected (409)');
+
+    // Audit log recorded for CC reference arrival verification
+    const ccAudit = getDb()
+      .prepare("SELECT details_json FROM audit_logs WHERE action = 'ORDER_REFERENCE' OR (action = 'ORDER_ARRIVAL_VERIFIED' AND entity_id = ?) ORDER BY created_at DESC LIMIT 1")
+      .get(s7OrderId) as { details_json: string } | undefined;
+    assert(Boolean(ccAudit && ccAudit.details_json.includes('ORDER_REFERENCE')), 'Audit log records ORDER_REFERENCE arrival verification');
+
+    // Admin Users CRUD: Create -> Read -> Update -> Delete (+ Student RBAC 403)
+    const crudEmail = `crud.staff.${Date.now()}@cravecanteen.edu`;
+    const stuCreateTry = await apiCall(baseUrl, 'POST', '/api/users', studentJar, {
+      name: 'Blocked User',
+      email: crudEmail,
+      password: 'Password123!',
+      role: 'STAFF',
+    });
+    assert(stuCreateTry.status === 403, 'Student cannot create user via POST /api/users (403)');
+
+    const adminCreateUser = await apiCall(baseUrl, 'POST', '/api/users', adminJar, {
+      name: 'CRUD Test Staff',
+      email: crudEmail,
+      password: 'Password123!',
+      role: 'STAFF',
+      department: 'Kitchen',
+    });
+    assert(adminCreateUser.status === 201 && Boolean(adminCreateUser.data.user?.id), 'Admin creates user via POST /api/users (201)');
+    const crudUserId = adminCreateUser.data.user.id as string;
+
+    const adminEditUser = await apiCall(baseUrl, 'PATCH', `/api/users/${crudUserId}`, adminJar, {
+      name: 'CRUD Updated Staff',
+      role: 'KITCHEN_STAFF',
+      department: 'Main Kitchen',
+    });
+    assert(
+      adminEditUser.status === 200 &&
+        adminEditUser.data.user?.name === 'CRUD Updated Staff' &&
+        adminEditUser.data.user?.role === 'KITCHEN_STAFF',
+      'Admin updates user via PATCH /api/users/:id (200)'
+    );
+
+    const adminDeleteUser = await apiCall(baseUrl, 'DELETE', `/api/users/${crudUserId}`, adminJar);
+    assert(adminDeleteUser.status === 200 && adminDeleteUser.data.success === true, 'Admin deletes user without orders via DELETE /api/users/:id (200)');
   } finally {
     server.close();
     closeDatabase();

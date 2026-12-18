@@ -6,7 +6,7 @@ import { OrderDetailsModal } from '../orders/OrderDetailsModal';
 import {
   ChefHat, LayoutDashboard, ClipboardList, KeyRound, Flame, PackageCheck,
   History, Utensils, Package, Users, ShieldCheck, LogOut, RefreshCw,
-  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3
+  CheckCircle2, AlertCircle, Loader2, Plus, X, ArrowRight, Eye, Edit3, Trash2
 } from 'lucide-react';
 
 interface StaffPortalProps {
@@ -20,6 +20,7 @@ interface StaffPortalProps {
   onLogout: () => void;
   onUserUpdated?: (user: User) => void;
   onSwitchToOrdering?: () => void;
+  onRefreshData?: () => Promise<void> | void;
   userRole?: string;
 }
 
@@ -41,6 +42,7 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   menuItems,
   onUpdateMenu,
   onLogout,
+  onRefreshData,
 }) => {
   const isAdmin = Boolean(
     currentUser &&
@@ -51,8 +53,24 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
 
   const [activeTab, setActiveTab] = useState<PortalTab>('dashboard');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [paymentGatewayStatus, setPaymentGatewayStatus] = useState<'ACTIVE' | 'DISABLED' | 'NOT_INTEGRATED'>('NOT_INTEGRATED');
   const [inspectOrder, setInspectOrder] = useState<Order | null>(null);
   const [editingFood, setEditingFood] = useState<{ id: string; name: string; price: string; category: string; description: string } | null>(null);
+  const [viewingUser, setViewingUser] = useState<User | null>(null);
+  const [editingUser, setEditingUser] = useState<{
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+    status: 'ACTIVE' | 'SUSPENDED' | 'INACTIVE';
+    department: string;
+    employeeId: string;
+    studentId: string;
+    phoneNumber: string;
+    password: string;
+  } | null>(null);
+  const [savingUserEdit, setSavingUserEdit] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Token verification inputs
@@ -112,10 +130,35 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
   }, [isAdmin]);
 
   useEffect(() => {
+    serverApi
+      .getPaymentStatus()
+      .then((res) => setPaymentGatewayStatus(res.status))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (activeTab === 'dashboard' || activeTab === 'users' || activeTab === 'audit' || activeTab === 'menu') {
       loadAdminData();
     }
   }, [activeTab, loadAdminData]);
+
+  const handleRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    setFeedback(null);
+    try {
+      await Promise.all([
+        onRefreshData ? Promise.resolve(onRefreshData()) : Promise.resolve(onUpdateStatus('', OrderStatus.BOOKED)),
+        loadAdminData(),
+        serverApi.getPaymentStatus().then((res) => setPaymentGatewayStatus(res.status)).catch(() => {}),
+      ]);
+      setFeedback({ type: 'success', message: 'Orders and dashboard data refreshed.' });
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Refresh failed' });
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   const bookedOrders = orders.filter((o) => o.status === OrderStatus.BOOKED);
   const arrivedOrders = orders.filter((o) => o.status === OrderStatus.ARRIVED);
@@ -133,7 +176,7 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
     try {
       const updated = await serverApi.verifyArrival(arrivalTokenInput.trim(), orderId);
       setArrivalTokenInput('');
-      setFeedback({ type: 'success', message: `Arrival verified for Order ${updated.shortCode} (${updated.id}). Ready for kitchen preparation.` });
+      setFeedback({ type: 'success', message: `Arrival Verified Successfully — Order ${updated.shortCode} (${updated.id}) is now Arrived.` });
       await onUpdateStatus(updated.id, OrderStatus.ARRIVED);
     } catch (err: any) {
       setFeedback({ type: 'error', message: err?.message || 'Arrival verification failed' });
@@ -260,6 +303,62 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
     }
   };
 
+  const openEditUser = (u: User) => {
+    setEditingUser({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      role: String(u.role),
+      status: (u.status as 'ACTIVE' | 'SUSPENDED' | 'INACTIVE') || 'ACTIVE',
+      department: u.department || '',
+      employeeId: u.employeeId || '',
+      studentId: u.studentId || '',
+      phoneNumber: u.phoneNumber || '',
+      password: '',
+    });
+  };
+
+  const handleSaveUserEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setSavingUserEdit(true);
+    setFeedback(null);
+    try {
+      await serverApi.updateUser(editingUser.id, {
+        name: editingUser.name,
+        email: editingUser.email,
+        role: editingUser.role,
+        status: editingUser.status,
+        department: editingUser.department,
+        employeeId: editingUser.employeeId,
+        studentId: editingUser.studentId,
+        phoneNumber: editingUser.phoneNumber,
+        password: editingUser.password.trim() || undefined,
+      });
+      setEditingUser(null);
+      setFeedback({ type: 'success', message: 'User account updated.' });
+      await loadAdminData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Failed to update user' });
+    } finally {
+      setSavingUserEdit(false);
+    }
+  };
+
+  const handleDeleteUser = async (u: User) => {
+    if (typeof window !== 'undefined' && !window.confirm(`Delete user "${u.name}" (${u.email})? This cannot be undone.`)) {
+      return;
+    }
+    setFeedback(null);
+    try {
+      await serverApi.deleteUser(u.id);
+      setFeedback({ type: 'success', message: `User ${u.name} deleted.` });
+      await loadAdminData();
+    } catch (err: any) {
+      setFeedback({ type: 'error', message: err?.message || 'Failed to delete user' });
+    }
+  };
+
   const navItems: Array<{ id: PortalTab; label: string; count?: number; icon: any; adminOnly?: boolean }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'incoming', label: 'Incoming (Booked)', count: bookedOrders.length, icon: ClipboardList },
@@ -358,19 +457,29 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <span className="px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] font-bold">
-              Payment: NOT_INTEGRATED
-            </span>
+            {(() => {
+              const effectivePayStatus = adminStats?.integrations?.payment?.status || paymentGatewayStatus;
+              const isActive = effectivePayStatus === 'ACTIVE';
+              return (
+                <span
+                  className={`px-3 py-1 rounded-full border text-[11px] font-bold ${
+                    isActive
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  Payment: {effectivePayStatus}
+                </span>
+              );
+            })()}
             <button
               type="button"
-              onClick={() => {
-                onUpdateStatus('', OrderStatus.BOOKED);
-                loadAdminData();
-              }}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800"
+              onClick={handleRefresh}
+              disabled={isRefreshing}
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Refresh</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>{isRefreshing ? 'Refreshing...' : 'Refresh'}</span>
             </button>
             <button
               type="button"
@@ -445,7 +554,7 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                   <p className="text-sm">Students / Faculty: <strong>{adminStats.users.customers}</strong></p>
                   <p className="text-sm">Kitchen / Admin: <strong>{adminStats.users.staff}</strong></p>
                   <p className="text-xs text-amber-600 font-semibold pt-1">
-                    WhatsApp: {adminStats.integrations.notifications.whatsapp} • Payment: {adminStats.integrations.payment.status}
+                    Payment: {adminStats.integrations.payment.status}
                   </p>
                 </div>
               </div>
@@ -458,10 +567,10 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
           <div className="space-y-6">
             <form onSubmit={(e) => handleVerifyArrival(e)} className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <label htmlFor="arrival-token-input" className="block text-sm font-bold">
-                Verify Student Arrival Token (Manual Entry)
+                Verify Student Arrival – Token or Order Reference
               </label>
               <p className="text-xs text-slate-500">
-                Camera QR scanning is unavailable in this view; enter the student&apos;s <code className="font-mono">ARR-...</code> token to confirm arrival before starting preparation.
+                Enter the student&apos;s arrival token or order reference to verify arrival.
               </p>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
@@ -469,7 +578,7 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                   type="text"
                   value={arrivalTokenInput}
                   onChange={(e) => setArrivalTokenInput(e.target.value)}
-                  placeholder="Enter Arrival Token (e.g. ARR-A1B2C3D4E5F6)"
+                  placeholder="Enter Arrival Token (ARR-...) or Order Reference (CC-...)"
                   className="flex-1 px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm"
                 />
                 <button
@@ -916,15 +1025,46 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                       <td className="p-3">{u.role}</td>
                       <td className="p-3">{u.status}</td>
                       <td className="p-3">
-                        {u.id !== currentUser?.id && (
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => handleToggleUserStatus(u)}
-                            className="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 font-semibold"
+                            onClick={() => setViewingUser(u)}
+                            title="View user details"
+                            aria-label={`View ${u.name}`}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                           >
-                            {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                            <Eye className="w-3.5 h-3.5" />
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => openEditUser(u)}
+                            title="Edit user"
+                            aria-label={`Edit ${u.name}`}
+                            className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          {u.id !== currentUser?.id && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleUserStatus(u)}
+                                className="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 font-semibold cursor-pointer"
+                              >
+                                {u.status === 'ACTIVE' ? 'Suspend' : 'Activate'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteUser(u)}
+                                title="Delete user"
+                                aria-label={`Delete ${u.name}`}
+                                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1033,6 +1173,165 @@ const StaffPortal: React.FC<StaffPortalProps> = ({
                 </button>
                 <button type="submit" className="px-4 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 text-white text-xs font-medium">
                   Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {viewingUser && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold">User Details</h3>
+                <button type="button" onClick={() => setViewingUser(null)} aria-label="Close user details">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <span className="text-zinc-500 block">Name</span>
+                  <span className="font-semibold">{viewingUser.name}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Role</span>
+                  <span className="font-semibold">{viewingUser.role}</span>
+                </div>
+                <div className="col-span-2">
+                  <span className="text-zinc-500 block">Email</span>
+                  <span className="font-mono break-all">{viewingUser.email}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Status</span>
+                  <span className="font-semibold">{viewingUser.status || 'ACTIVE'}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Department</span>
+                  <span>{viewingUser.department || 'Not provided'}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Student / Employee ID</span>
+                  <span className="font-mono">{viewingUser.studentId || viewingUser.employeeId || 'Not provided'}</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block">Phone</span>
+                  <span>{viewingUser.phoneNumber || 'Not provided'}</span>
+                </div>
+                <div className="col-span-2">
+                  <span className="text-zinc-500 block">User ID</span>
+                  <span className="font-mono text-[11px]">{viewingUser.id}</span>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const u = viewingUser;
+                    setViewingUser(null);
+                    openEditUser(u);
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Edit User</span>
+                </button>
+                <button type="button" onClick={() => setViewingUser(null)} className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs">
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {editingUser && (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <form onSubmit={handleSaveUserEdit} className="w-full max-w-md rounded-2xl bg-white dark:bg-[#14161b] border border-zinc-200 dark:border-zinc-800 p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold">Edit User Account</h3>
+                <button type="button" onClick={() => setEditingUser(null)} aria-label="Close edit user">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <input
+                required
+                placeholder="Full Name"
+                value={editingUser.name}
+                onChange={(e) => setEditingUser({ ...editingUser, name: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+              />
+              <input
+                required
+                type="email"
+                placeholder="Email"
+                value={editingUser.email}
+                onChange={(e) => setEditingUser({ ...editingUser, email: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={editingUser.role}
+                  onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                >
+                  <option value="STAFF">STAFF</option>
+                  <option value="KITCHEN_STAFF">KITCHEN_STAFF</option>
+                  <option value="CANTEEN_MANAGER">CANTEEN_MANAGER</option>
+                  <option value="ADMIN">ADMIN</option>
+                  <option value="FACULTY">FACULTY</option>
+                  <option value="STUDENT">STUDENT</option>
+                </select>
+                <select
+                  value={editingUser.status}
+                  onChange={(e) => setEditingUser({ ...editingUser, status: e.target.value as 'ACTIVE' | 'SUSPENDED' | 'INACTIVE' })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                >
+                  <option value="ACTIVE">ACTIVE</option>
+                  <option value="SUSPENDED">SUSPENDED</option>
+                  <option value="INACTIVE">INACTIVE</option>
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  placeholder="Department"
+                  value={editingUser.department}
+                  onChange={(e) => setEditingUser({ ...editingUser, department: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+                />
+                <input
+                  placeholder="Phone Number"
+                  value={editingUser.phoneNumber}
+                  onChange={(e) => setEditingUser({ ...editingUser, phoneNumber: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  placeholder="Student ID"
+                  value={editingUser.studentId}
+                  onChange={(e) => setEditingUser({ ...editingUser, studentId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+                />
+                <input
+                  placeholder="Employee ID"
+                  value={editingUser.employeeId}
+                  onChange={(e) => setEditingUser({ ...editingUser, employeeId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+                />
+              </div>
+              <input
+                type="password"
+                minLength={8}
+                placeholder="New Password (optional, min 8 chars)"
+                value={editingUser.password}
+                onChange={(e) => setEditingUser({ ...editingUser, password: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent text-xs"
+              />
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setEditingUser(null)} className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs">
+                  Cancel
+                </button>
+                <button type="submit" disabled={savingUserEdit} className="px-4 py-1.5 rounded-lg bg-orange-700 hover:bg-orange-800 disabled:opacity-60 text-white text-xs font-medium">
+                  {savingUserEdit ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>

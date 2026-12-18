@@ -296,7 +296,7 @@ async function main() {
 
     await page.fill('#arrival-token-input', arrTokenText);
     await page.getByRole('button', { name: /Verify Arrival/i }).click();
-    await page.waitForSelector('text=Arrival verified for Order', { timeout: 8000 });
+    await page.waitForSelector('text=Arrival Verified Successfully', { timeout: 8000 });
     assert(true, 'Kitchen verified student Arrival token in UI');
 
     // Arrived -> Start Preparing

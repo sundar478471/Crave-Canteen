@@ -827,10 +827,11 @@ export default {
       if (pathname === '/api/orders' && request.method === 'GET') {
         await expireStaleOrders(db);
         const isStaff = STAFF_ROLES.has(auth.user.role.toUpperCase());
+        const isAdmin = ADMIN_ROLES.has(auth.user.role.toUpperCase());
         const res = isStaff
           ? await db.prepare('SELECT * FROM orders ORDER BY created_at DESC LIMIT 200').all()
           : await db.prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').bind(auth.user.id).all();
-        const orders = await Promise.all((res.results || []).map((r) => hydrateOrder(db, r, !isStaff || String(r.user_id) === auth.user.id)));
+        const orders = await Promise.all((res.results || []).map((r) => hydrateOrder(db, r, isAdmin || String(r.user_id) === auth.user.id)));
         return jsonResponse({ orders });
       }
 
@@ -1025,18 +1026,64 @@ export default {
         if (!STAFF_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
         const body = (await request.json().catch(() => ({}))) as any;
         const rawTok = String(body.token || '').trim().toUpperCase();
-        if (!rawTok) return jsonResponse({ error: 'Arrival token is required' }, 400);
-        const arr = await db.prepare('SELECT * FROM arrival_tokens WHERE token_hash = ?').bind(sha256(rawTok)).first();
-        if (!arr) return jsonResponse({ error: 'Invalid arrival token' }, 400);
-        if (arr.used_at) return jsonResponse({ error: 'Arrival token already used' }, 409);
+        if (!rawTok) return jsonResponse({ error: 'Arrival token or order reference is required' }, 400);
+
         const now = Date.now();
-        if (Number(arr.expires_at) < now) return jsonResponse({ error: 'Arrival token expired' }, 410);
-        const orderId = String(arr.order_id);
-        await db.batch([
-          db.prepare('UPDATE arrival_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').bind(now, auth.user.id, String(arr.id)),
+        const isOrderRef = /^CC-[A-Z0-9]{4,12}$/.test(rawTok);
+        let orderRow: Record<string, unknown> | null = null;
+        let arrId: string | null = null;
+        let verificationMode: 'ARRIVAL_TOKEN' | 'ORDER_REFERENCE' = 'ARRIVAL_TOKEN';
+
+        if (isOrderRef) {
+          verificationMode = 'ORDER_REFERENCE';
+          const matched = await db.prepare('SELECT * FROM orders WHERE UPPER(short_code) = ?').bind(rawTok).all();
+          const rows = (matched.results || []) as Array<Record<string, unknown>>;
+          if (rows.length === 0) return jsonResponse({ error: 'Order not found or reference is invalid.' }, 404);
+          if (rows.length > 1) return jsonResponse({ error: 'Ambiguous order reference; please use the full ARR-... token.' }, 409);
+          orderRow = rows[0];
+          const arr = await db.prepare('SELECT id FROM arrival_tokens WHERE order_id = ? AND used_at IS NULL').bind(String(orderRow.id)).first();
+          arrId = arr ? String(arr.id) : null;
+        } else {
+          const arr = await db.prepare('SELECT * FROM arrival_tokens WHERE token_hash = ?').bind(sha256(rawTok)).first();
+          if (!arr) return jsonResponse({ error: 'Invalid arrival token' }, 400);
+          if (arr.used_at) return jsonResponse({ error: 'Arrival token already used' }, 409);
+          if (Number(arr.expires_at) < now) return jsonResponse({ error: 'Arrival token expired' }, 410);
+          arrId = String(arr.id);
+          orderRow = (await db.prepare('SELECT * FROM orders WHERE id = ?').bind(String(arr.order_id)).first()) as Record<string, unknown> | null;
+          if (!orderRow) return jsonResponse({ error: 'Order not found or reference is invalid.' }, 404);
+        }
+
+        const orderId = String(orderRow.id);
+        if (orderRow.status !== 'Booked') {
+          return jsonResponse({ error: `Cannot verify arrival for order in status '${String(orderRow.status)}'` }, 409);
+        }
+        if ((orderRow.payment_method === 'RAZORPAY' || orderRow.payment_status === 'FAILED') && orderRow.payment_status !== 'PAID') {
+          return jsonResponse({ error: `Cannot verify arrival: online payment is not confirmed (${String(orderRow.payment_status)}).` }, 409);
+        }
+
+        const note =
+          verificationMode === 'ORDER_REFERENCE'
+            ? `Arrival verified via order reference ${rawTok}`
+            : 'Arrival token verified';
+
+        const stmts = [];
+        if (arrId) {
+          stmts.push(db.prepare('UPDATE arrival_tokens SET used_at = ?, used_by = ? WHERE id = ? AND used_at IS NULL').bind(now, auth.user.id, arrId));
+        }
+        stmts.push(
           db.prepare("UPDATE orders SET status = 'Arrived', arrived_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = 'Booked'").bind(now, now, orderId),
-          db.prepare("INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, 'Booked', 'Arrived', ?, ?, 'Arrival token verified', ?)").bind(`evt_${randomHex(8)}`, orderId, auth.user.id, auth.user.role, now),
-        ]);
+          db.prepare("INSERT INTO order_events (id, order_id, from_status, to_status, actor_id, actor_role, note, created_at) VALUES (?, ?, 'Booked', 'Arrived', ?, ?, ?, ?)").bind(`evt_${randomHex(8)}`, orderId, auth.user.id, auth.user.role, note, now)
+        );
+        await db.batch(stmts);
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'ORDER_ARRIVAL_VERIFIED',
+          entityType: 'orders',
+          entityId: orderId,
+          details: { verificationMode, reference: rawTok },
+          ip,
+        });
         const updated = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(orderId).first();
         return jsonResponse({ success: true, order: await hydrateOrder(db, updated!, false) });
       }
@@ -1076,8 +1123,22 @@ export default {
         const isStaff = STAFF_ROLES.has(auth.user.role);
 
         if (!action && request.method === 'GET') {
+          const isAdmin = ADMIN_ROLES.has(auth.user.role.toUpperCase());
           if (!isStaff && String(orderRow.user_id) !== auth.user.id) return jsonResponse({ error: 'Forbidden' }, 403);
-          return jsonResponse({ order: await hydrateOrder(db, orderRow, !isStaff || String(orderRow.user_id) === auth.user.id) });
+          if (orderRow.status === 'Booked') {
+            const existingArr = await db.prepare('SELECT id FROM arrival_tokens WHERE order_id = ?').bind(orderId).first();
+            if (!existingArr) {
+              const now = Date.now();
+              const ttlMin = Math.max(1, Number(env.TOKEN_TTL_MINUTES || 15));
+              const expiresAt = Number(orderRow.expires_at) || now + ttlMin * 60 * 1000;
+              const rawArr = `ARR-${randomHex(6).toUpperCase()}`;
+              await db
+                .prepare('INSERT INTO arrival_tokens (id, order_id, token_hash, token_value, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+                .bind(`arr_${randomHex(8)}`, orderId, sha256(rawArr), rawArr, expiresAt, now)
+                .run();
+            }
+          }
+          return jsonResponse({ order: await hydrateOrder(db, orderRow, isAdmin || String(orderRow.user_id) === auth.user.id) });
         }
 
         if (action === 'prepare' && request.method === 'POST') {
@@ -1190,7 +1251,7 @@ export default {
           orders: { total: Number(o?.total || 0), active: Number(o?.active || 0), completed: Number(o?.completed || 0), cancelled: Number(o?.cancelled || 0), expired: Number(o?.expired || 0) },
           inventory: { totalItems: Number(i?.totalItems || 0), availableItems: Number(i?.availableItems || 0), outOfStockItems: Number(i?.outOfStockItems || 0), lowStockItems: Number(i?.lowStockItems || 0) },
           users: { total: Number(u?.total || 0), customers: Number(u?.customers || 0), staff: Number(u?.staff || 0) },
-          integrations: { payment: paymentStatus(env), notifications: { whatsapp: 'NOT_INTEGRATED' } },
+          integrations: { payment: paymentStatus(env) },
         });
       }
 
@@ -1204,6 +1265,205 @@ export default {
         if (!ADMIN_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
         const res = await db.prepare('SELECT id, name, email, role_name as role, student_id as studentId, employee_id as employeeId, department, phone_number as phoneNumber, status, last_login_at as lastLoginAt, created_at as createdAt, updated_at as updatedAt FROM users ORDER BY created_at DESC').all();
         return jsonResponse({ users: res.results || [] });
+      }
+
+      if (pathname === '/api/users' && request.method === 'POST') {
+        if (!ADMIN_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const cleanName = String(body.name || '').trim();
+        const cleanEmail = String(body.email || '').trim().toLowerCase();
+        const password = String(body.password || '');
+        const targetRole = String(body.role || 'STAFF').toUpperCase();
+        const allowedRoles = new Set(['STUDENT', 'FACULTY', 'STAFF', 'KITCHEN_STAFF', 'CANTEEN_MANAGER', 'ADMIN']);
+
+        if (!cleanName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          return jsonResponse({ error: 'Valid name and email are required' }, 400);
+        }
+        if (password.length < 8) {
+          return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
+        }
+        if (!allowedRoles.has(targetRole)) {
+          return jsonResponse({ error: 'Invalid role specified' }, 400);
+        }
+
+        const existing = await db.prepare('SELECT id FROM users WHERE email = ?').bind(cleanEmail).first();
+        if (existing) {
+          return jsonResponse({ error: 'A user with this email already exists' }, 409);
+        }
+
+        const roleRow = await db.prepare('SELECT id FROM roles WHERE name = ?').bind(targetRole).first<{ id: string }>();
+        if (!roleRow) {
+          return jsonResponse({ error: 'Role does not exist' }, 400);
+        }
+
+        const now = Date.now();
+        const id = `usr_${randomHex(8)}`;
+        await db
+          .prepare(
+            `INSERT INTO users (id, name, email, password_hash, role_id, role_name, student_id, employee_id, department, phone_number, status, failed_login_attempts, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, ?)`
+          )
+          .bind(
+            id,
+            cleanName,
+            cleanEmail,
+            hashPassword(password),
+            roleRow.id,
+            targetRole,
+            body.studentId || null,
+            body.employeeId || null,
+            body.department || null,
+            body.phoneNumber || null,
+            now,
+            now
+          )
+          .run();
+
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'ADMIN_USER_CREATED',
+          entityType: 'users',
+          entityId: id,
+          details: { email: cleanEmail, role: targetRole },
+          ip,
+        });
+
+        const created = await db
+          .prepare('SELECT id, name, email, role_name as role, student_id as studentId, employee_id as employeeId, department, phone_number as phoneNumber, status, created_at as createdAt, updated_at as updatedAt FROM users WHERE id = ?')
+          .bind(id)
+          .first();
+        return jsonResponse({ user: created }, 201);
+      }
+
+      const userStatusMatch = pathname.match(/^\/api\/users\/([^/]+)\/status$/);
+      if (userStatusMatch && request.method === 'PATCH') {
+        if (!ADMIN_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const targetId = decodeURIComponent(userStatusMatch[1]);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const nextStatus = String(body.status || '').toUpperCase();
+        if (!['ACTIVE', 'SUSPENDED', 'INACTIVE'].includes(nextStatus)) {
+          return jsonResponse({ error: 'Invalid status' }, 400);
+        }
+        const now = Date.now();
+        const upd = await db.prepare('UPDATE users SET status = ?, updated_at = ? WHERE id = ?').bind(nextStatus, now, targetId).run();
+        if ((upd.meta?.changes || 0) === 0) return jsonResponse({ error: 'User not found' }, 404);
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'ADMIN_USER_STATUS_UPDATED',
+          entityType: 'users',
+          entityId: targetId,
+          details: { status: nextStatus },
+          ip,
+        });
+        return jsonResponse({ success: true });
+      }
+
+      const userItemMatch = pathname.match(/^\/api\/users\/([^/]+)$/);
+      if (userItemMatch && request.method === 'PATCH') {
+        if (!ADMIN_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const targetId = decodeURIComponent(userItemMatch[1]);
+        const body = (await request.json().catch(() => ({}))) as any;
+        const cleanName = body.name !== undefined ? String(body.name).trim() : undefined;
+        const cleanEmail = body.email !== undefined ? String(body.email).trim().toLowerCase() : undefined;
+        const targetRole = body.role !== undefined ? String(body.role).toUpperCase() : undefined;
+        const targetStatus = body.status !== undefined ? String(body.status).toUpperCase() : undefined;
+        const allowedRoles = new Set(['STUDENT', 'FACULTY', 'STAFF', 'KITCHEN_STAFF', 'CANTEEN_MANAGER', 'ADMIN']);
+
+        if (cleanName !== undefined && cleanName.length < 2) return jsonResponse({ error: 'Name must be at least 2 characters' }, 400);
+        if (cleanEmail !== undefined && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return jsonResponse({ error: 'Valid email is required' }, 400);
+        if (targetRole !== undefined && !allowedRoles.has(targetRole)) return jsonResponse({ error: 'Invalid role specified' }, 400);
+        if (targetStatus !== undefined && !['ACTIVE', 'SUSPENDED', 'INACTIVE'].includes(targetStatus)) return jsonResponse({ error: 'Invalid status' }, 400);
+        if (body.password && String(body.password).length < 8) return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
+        if (targetId === auth.user.id && targetStatus && targetStatus !== 'ACTIVE') {
+          return jsonResponse({ error: 'You cannot suspend your own active admin account' }, 400);
+        }
+
+        const existing = await db.prepare('SELECT * FROM users WHERE id = ?').bind(targetId).first<Record<string, unknown>>();
+        if (!existing) return jsonResponse({ error: 'User not found' }, 404);
+
+        if (cleanEmail && cleanEmail !== String(existing.email).toLowerCase()) {
+          const dup = await db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').bind(cleanEmail, targetId).first();
+          if (dup) return jsonResponse({ error: 'Another user with this email already exists' }, 409);
+        }
+
+        let roleId = String(existing.role_id);
+        const nextRole = targetRole || String(existing.role_name);
+        if (targetRole && targetRole !== String(existing.role_name)) {
+          const roleRow = await db.prepare('SELECT id FROM roles WHERE name = ?').bind(targetRole).first<{ id: string }>();
+          if (!roleRow) return jsonResponse({ error: 'Role does not exist' }, 400);
+          roleId = roleRow.id;
+        }
+
+        const now = Date.now();
+        const nextStatus = targetStatus || String(existing.status);
+        const stmts = [
+          db
+            .prepare(
+              `UPDATE users SET name = ?, email = ?, role_id = ?, role_name = ?, student_id = ?, employee_id = ?, department = ?, phone_number = ?, status = ?, updated_at = ? WHERE id = ?`
+            )
+            .bind(
+              cleanName ?? String(existing.name),
+              cleanEmail ?? String(existing.email),
+              roleId,
+              nextRole,
+              body.studentId !== undefined ? (body.studentId || null) : existing.student_id,
+              body.employeeId !== undefined ? (body.employeeId || null) : existing.employee_id,
+              body.department !== undefined ? (body.department || null) : existing.department,
+              body.phoneNumber !== undefined ? (body.phoneNumber || null) : existing.phone_number,
+              nextStatus,
+              now,
+              targetId
+            ),
+        ];
+        if (body.password && String(body.password).length >= 8) {
+          stmts.push(db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').bind(hashPassword(String(body.password)), now, targetId));
+        }
+        if (nextStatus !== 'ACTIVE') {
+          stmts.push(db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').bind(now, targetId));
+        }
+        await db.batch(stmts);
+
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'ADMIN_USER_UPDATED',
+          entityType: 'users',
+          entityId: targetId,
+          details: { role: nextRole, status: nextStatus },
+          ip,
+        });
+
+        const updated = await db
+          .prepare('SELECT id, name, email, role_name as role, student_id as studentId, employee_id as employeeId, department, phone_number as phoneNumber, status, last_login_at as lastLoginAt, created_at as createdAt, updated_at as updatedAt FROM users WHERE id = ?')
+          .bind(targetId)
+          .first();
+        return jsonResponse({ user: updated });
+      }
+
+      if (userItemMatch && request.method === 'DELETE') {
+        if (!ADMIN_ROLES.has(auth.user.role)) return jsonResponse({ error: 'Forbidden' }, 403);
+        const targetId = decodeURIComponent(userItemMatch[1]);
+        if (targetId === auth.user.id) return jsonResponse({ error: 'You cannot delete your own active admin account' }, 400);
+
+        const orderCount = await db.prepare('SELECT COUNT(*) as cnt FROM orders WHERE user_id = ?').bind(targetId).first<{ cnt: number }>();
+        if ((orderCount?.cnt || 0) > 0) {
+          return jsonResponse({ error: 'Cannot delete user with existing orders; suspend account instead.' }, 409);
+        }
+
+        const del = await db.prepare('DELETE FROM users WHERE id = ?').bind(targetId).run();
+        if ((del.meta?.changes || 0) === 0) return jsonResponse({ error: 'User not found' }, 404);
+
+        await logAudit(db, {
+          actorId: auth.user.id,
+          actorRole: auth.user.role,
+          action: 'ADMIN_USER_DELETED',
+          entityType: 'users',
+          entityId: targetId,
+          ip,
+        });
+        return jsonResponse({ success: true });
       }
 
       return jsonResponse({ error: 'API endpoint not found' }, 404);
